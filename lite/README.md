@@ -179,7 +179,7 @@ dbmigration-lite -config config.yaml -action purge -table orders
 
 FLOAT 和 DOUBLE **分开用两组阈值**，不是共用一个 `abs_tolerance`。原因是两者的有效数字相差一倍以上：FLOAT 约 7 位，DOUBLE 约 15 位。用 FLOAT 那组 1e-4 / 1e-5 去卡 DOUBLE，一笔千万元级的金额差异要到 100 元才会被判失败，等于放过了真实差异。判定说明里会写明本次用的是 `浮点(FLOAT)` 还是 `浮点(DOUBLE)` 的阈值，日志里可以直接核对。
 
-配置项：`abs_tolerance` / `rel_tolerance` 管 FLOAT，`double_abs_tolerance` / `double_rel_tolerance` 管 DOUBLE，四者都可以改。每项都可以显式配 0，表示零容差（两边必须完全相等）；配负数会在启动时被拒绝，不会被当成"没配"而回填默认值。
+配置项：`abs_tolerance` / `rel_tolerance` 管 FLOAT，`double_abs_tolerance` / `double_rel_tolerance` 管 DOUBLE，四者都可以改。每项都可以显式配 0，表示零容差（两边必须完全相等）；负数、无穷大（YAML 里写 `.inf`）和 NaN（`.nan`）都会在启动时被拒绝——无穷大容差会让浮点比对全部恒通过，等于把金额校验关掉，NaN 则让比对恒不通过；它们也不会被当成"没配"而回填默认值。容差必须是有限非负数。
 
 一个实操提示：DOUBLE 的默认相对容差 1e-12 很严，对千万行级的 `SUM` 可能因为浮点累加误差而误报（差值是误差而非数据错误）。这类大表可以适度放宽到 1e-10 一档，用 `sample` 抽查确认没有真实差异后再放宽，比直接放到 FLOAT 的 1e-5 安全得多。
 

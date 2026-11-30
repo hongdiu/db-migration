@@ -161,6 +161,39 @@ func TestToleranceExplicitZeroAndNegative(t *testing.T) {
 	}
 }
 
+// 回归场景：YAML 的 .inf / .nan 能直接解析成浮点无穷大与 NaN，
+// 旧校验只拦负数，+Inf 容差会让浮点比对阈值恒为 +Inf（全部恒通过，金额校验整道失效），
+// NaN 则让比对恒不通过。四项容差都必须拒绝这两个值，只放行有限非负数。
+func TestToleranceRejectsInfinityAndNaN(t *testing.T) {
+	base := "database:\n  dsn: x\ntables:\n  - name: a\n    mode: conditional\n    archive_table: ah\n    condition: 'id>0'\n    verify:\n      "
+	for _, key := range []string{"abs_tolerance", "rel_tolerance", "double_abs_tolerance", "double_rel_tolerance"} {
+		for _, lit := range []struct {
+			value string // YAML 写法
+			kind  string // 报错说明用
+		}{
+			{".inf", "无穷"},
+			{".nan", "有限"},
+		} {
+			_, err := LoadConfig(writeTempConfig(t, base+key+": "+lit.value+"\n"))
+			if err == nil {
+				t.Fatalf("%s 配 %s（%s）应被拒绝，实际通过了", key, lit.value, lit.kind)
+			}
+			if !strings.Contains(err.Error(), key) || !strings.Contains(err.Error(), "有限非负数") {
+				t.Fatalf("%s 配 %s 的报错应指出字段名并说明必须为有限非负数，实际 %v", key, lit.value, err)
+			}
+		}
+	}
+	// 合法大数（有限值）不受影响，只拦非有限值。
+	cfg, err := LoadConfig(writeTempConfig(t, base+"abs_tolerance: 1e300\n      rel_tolerance: 1e300\n"))
+	if err != nil {
+		t.Fatalf("有限大数应放行: %v", err)
+	}
+	tols := cfg.Tables[0].Verify.Tolerances()
+	if tols.For(NumericFloat).Abs != 1e300 || tols.For(NumericFloat).Rel != 1e300 {
+		t.Fatalf("有限大数容差应原样保留: %+v", tols)
+	}
+}
+
 func TestLoadConfigFullTable(t *testing.T) {
 	content := `
 database:

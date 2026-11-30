@@ -9,6 +9,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"regexp"
 	"strings"
@@ -185,6 +186,12 @@ func (c *Config) applyDefaults() error {
 		} {
 			if tc.value < 0 {
 				return fmt.Errorf("tables[%d].verify.%s 不能为负数", i, tc.name)
+			}
+			// 无穷大与 NaN 也必须拒绝：+Inf 容差会让 compareFloat 的阈值恒为 +Inf，
+			// 浮点比对全部恒通过，等于把金额校验整道关掉；NaN 则让比对恒不通过。
+			// YAML 里 .inf / .nan 能直接解析成这两个值，不能只靠"不能为负数"拦。
+			if math.IsInf(tc.value, 0) || math.IsNaN(tc.value) {
+				return fmt.Errorf("tables[%d].verify.%s 必须是有限非负数（当前值 %v）：+Inf 会让浮点比对恒通过，NaN 会让比对恒不通过；金额容差请显式配成有限数值，0 表示零容差", i, tc.name, tc.value)
 			}
 		}
 		// 回写具体值，便于调试与后续取值口径一致。
