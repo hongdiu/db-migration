@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -155,5 +156,27 @@ func TestOutputReviewSQLWritesFile(t *testing.T) {
 	}
 	if filepath.Ext(path) != ".sql" {
 		t.Fatalf("扩展名应为 .sql: %s", path)
+	}
+}
+
+// 复查 SQL 文件名的时间戳必须精确到毫秒：秒级时间戳下，同一秒内的多次输出
+// （如对同一张表先 verify 再触发 purge 失败输出）会互相覆盖，前一份复查 SQL 丢失。
+func TestOutputSQLFilenamesUseMillisecondTimestamp(t *testing.T) {
+	dir := t.TempDir()
+	reviewPath, err := OutputReviewSQL(dir, "orders", "SELECT 1;\n")
+	if err != nil {
+		t.Fatalf("输出复查 SQL 失败: %v", err)
+	}
+	reviewRe := regexp.MustCompile(`^review_orders_\d{8}_\d{6}_\d{3}\.sql$`)
+	if !reviewRe.MatchString(filepath.Base(reviewPath)) {
+		t.Fatalf("复查 SQL 文件名应含毫秒级时间戳: %s", filepath.Base(reviewPath))
+	}
+	samplePath, err := OutputSampleSQL(dir, "orders", 4242, "SELECT 1;\n")
+	if err != nil {
+		t.Fatalf("输出抽样 SQL 失败: %v", err)
+	}
+	sampleRe := regexp.MustCompile(`^sample_orders_seed4242_\d{8}_\d{6}_\d{3}\.sql$`)
+	if !sampleRe.MatchString(filepath.Base(samplePath)) {
+		t.Fatalf("抽样 SQL 文件名应含毫秒级时间戳: %s", filepath.Base(samplePath))
 	}
 }

@@ -196,14 +196,16 @@ func buildFieldReview(f ReviewField, sourceTable, archiveTable, srcWhere, archiv
 }
 
 // OutputReviewSQL 把复查 SQL 同时写入文件并打印到控制台，两处内容完全一致。
+// 文件名时间戳精确到毫秒：verify 与 purge 失败输出、多张表连续输出
+// 若落在同一秒内，秒级时间戳会互相覆盖。
 func OutputReviewSQL(outputDir, sourceTable string, sqlText string) (string, error) {
-	return outputSQL(outputDir, fmt.Sprintf("review_%s_%s.sql", sourceTable, time.Now().Format("20060102_150405")), sqlText)
+	return outputSQL(outputDir, fmt.Sprintf("review_%s_%s.sql", sourceTable, time.Now().Format("20060102_150405_000")), sqlText)
 }
 
 // OutputSampleSQL 输出独立抽样动作的复查 SQL，文件名带种子，
-// 避免同一秒内反复执行时互相覆盖。
+// 时间戳精确到毫秒，同一秒内反复执行也不会互相覆盖。
 func OutputSampleSQL(outputDir, sourceTable string, seed int64, sqlText string) (string, error) {
-	return outputSQL(outputDir, fmt.Sprintf("sample_%s_seed%d_%s.sql", sourceTable, seed, time.Now().Format("20060102_150405")), sqlText)
+	return outputSQL(outputDir, fmt.Sprintf("sample_%s_seed%d_%s.sql", sourceTable, seed, time.Now().Format("20060102_150405_000")), sqlText)
 }
 
 // outputSQL 写文件并原样打印到控制台，两处内容完全一致。

@@ -85,7 +85,7 @@ func JudgePendingPurge(cp *Checkpoint, remaining int64) (PurgeRecovery, error) {
 	}
 	if cp.PurgePendingTo <= cp.PurgePendingFrom {
 		// 区间是左开右闭的 (From, To]，两端相等时区间为空，不可能对应任何计划删除行。
-		return PurgeRecovery{}, fmt.Errorf("进度文件中的删除意图区间异常：[%d, %d]，请人工核对进度文件",
+		return PurgeRecovery{}, fmt.Errorf("进度文件中的删除意图区间异常：(From, To] = (%d, %d]，请人工核对进度文件",
 			cp.PurgePendingFrom, cp.PurgePendingTo)
 	}
 	switch remaining {
@@ -103,6 +103,22 @@ func JudgePendingPurge(cp *Checkpoint, remaining int64) (PurgeRecovery, error) {
 			"可能有外部写入或删除夹在中间。请人工核对该区间后，把进度文件里的 purge_last_key/purge_deleted 改成实际值，再重跑",
 			cp.PurgePendingFrom, cp.PurgePendingTo, cp.PurgePendingRows, remaining)
 	}
+}
+
+// SampleStartKeyWithPending 计算"限定抽样范围"用的起点，处理未确认的删除意图。
+//
+// 背景：purge 死在 DELETE 已提交、确认落盘之前时，进度文件里留着一条已生效但
+// 未确认的意图，PurgeLastKey 还停在这批之前。这批主键已从源表删除，
+// 抽样范围若不越过它，抽中就会误报"主键在源表中不存在（可能已被 purge 删除）"。
+//
+// 意图存在且判定为已生效（rec.Applied）时，起点推到批次终点 rec.StartKey；
+// 未生效（批次还没删，源表还有这些行，抽到是安全的）或没有意图时保持原起点。
+// 纯函数，便于单测覆盖 bug 场景：起点必须越过已删批次，而不是停留在 PurgeLastKey。
+func SampleStartKeyWithPending(cp *Checkpoint, rec PurgeRecovery, origKey int64) int64 {
+	if cp != nil && cp.PurgePendingRows > 0 && rec.Applied {
+		return rec.StartKey
+	}
+	return origKey
 }
 
 // -force 放行的三类场景。用中文写进审计文件，运维翻看时不用猜缩写。

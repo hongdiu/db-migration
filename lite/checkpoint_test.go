@@ -44,6 +44,37 @@ func TestJudgePendingPurge(t *testing.T) {
 	bad := &Checkpoint{PurgePendingFrom: 200, PurgePendingTo: 100, PurgePendingRows: 5}
 	if _, err := JudgePendingPurge(bad, 0); err == nil {
 		t.Fatal("区间倒置应报错")
+	} else if !strings.Contains(err.Error(), "(200, 100]") {
+		t.Fatalf("区间异常文案应使用左开右闭记法 (From, To]: %v", err)
+	}
+}
+
+// 回归场景：purge 死在 DELETE 已提交、确认落盘之前时，进度文件里有已生效但未确认的
+// 意图，PurgeLastKey 还停在这批之前。sample 的抽样起点必须越过这批已删主键
+// （推到批次终点），否则抽中就会误报"主键在源表中不存在"。
+func TestSampleStartKeyWithPending(t *testing.T) {
+	cp := &Checkpoint{
+		Stage: "purging", PurgeLastKey: 100, PurgeDeleted: 50,
+		PurgePendingFrom: 100, PurgePendingTo: 200, PurgePendingRows: 30,
+	}
+	applied := PurgeRecovery{HasPending: true, Applied: true, StartKey: 200, Deleted: 80}
+	// 已生效：起点推到批次终点 200，而不是停留在 PurgeLastKey 100。
+	if got := SampleStartKeyWithPending(cp, applied, 100); got != 200 {
+		t.Fatalf("意图已生效时起点应推到批次终点 200，实际 %d", got)
+	}
+	// 未生效：批次还没删，源表还有这些行，抽到是安全的，保持原起点。
+	notApplied := PurgeRecovery{HasPending: true, Applied: false}
+	if got := SampleStartKeyWithPending(cp, notApplied, 100); got != 100 {
+		t.Fatalf("意图未生效时应保持原起点 100，实际 %d", got)
+	}
+	// 没有未确认批次：保持原起点。
+	none := &Checkpoint{Stage: "purging", PurgeLastKey: 100}
+	if got := SampleStartKeyWithPending(none, applied, 100); got != 100 {
+		t.Fatalf("无意图时应保持原起点 100，实际 %d", got)
+	}
+	// 进度文件缺失：保持原起点。
+	if got := SampleStartKeyWithPending(nil, applied, 100); got != 100 {
+		t.Fatalf("无进度文件时应保持原起点 100，实际 %d", got)
 	}
 }
 

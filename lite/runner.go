@@ -216,6 +216,16 @@ func DoSample(ctx context.Context, db *sql.DB, cfg *Config, t *TableCfg, seed in
 	if cp != nil && cp.Stage == "purging" {
 		startKey = cp.PurgeLastKey
 	}
+	// 未确认的删除意图要先核对再定抽样起点：上次 purge 可能死在 DELETE 已提交、
+	// 确认落盘之前，这批主键已从源表删除，但进度还停在这批之前。
+	// 不恢复的话抽样范围会覆盖这批主键，抽中就会误报"主键在源表中不存在"。
+	if cp != nil && cp.PurgePendingRows > 0 {
+		rec, err := recoverPendingPurgeBatch(ctx, db, t, keyCol, cp)
+		if err != nil {
+			return err
+		}
+		startKey = SampleStartKeyWithPending(cp, *rec, startKey)
+	}
 	archiveCond := BuildSampleWhereByKey(keyCol, startKey)
 	if startKey > 0 {
 		fmt.Printf("表 %s 已有删除进度，本次只对主键大于 %d 的部分抽样，避免抽到已删行。\n", t.Name, startKey)
@@ -371,6 +381,29 @@ func buildPurgeFailureReviewSQL(t *TableCfg, outcome *VerifyOutcome) string {
 		outcome.Seed, t.Verify.Tolerances())
 }
 
+// recoverPendingPurgeBatch 查源表核对上次"已发起、尚未确认"的删除批次是否已生效。
+// purge 续删与 sample 限定抽样范围都走这里，保证两处对同一份进度文件的判定一致：
+// 剩余 0 行判定为已删，剩余等于计划行数判定为未删，其他停下交人工。
+// 没有未确认批次时调用方不会进入本函数（由 PurgePendingRows > 0 把门）。
+func recoverPendingPurgeBatch(ctx context.Context, db *sql.DB, t *TableCfg, keyCol string, cp *Checkpoint) (*PurgeRecovery, error) {
+	remaining, err := countRowsInKeyRange(ctx, db, t.Name, keyCol, t.Condition, cp.PurgePendingFrom, cp.PurgePendingTo)
+	if err != nil {
+		return nil, fmt.Errorf("核对上次未确认的删除批次失败: %w", err)
+	}
+	rec, err := JudgePendingPurge(cp, remaining)
+	if err != nil {
+		return nil, err
+	}
+	if rec.Applied {
+		fmt.Printf("表 %s 上次删除的批次（主键 (%d, %d]，%d 行）已确认生效，进度推进到主键 %d。\n",
+			t.Name, cp.PurgePendingFrom, cp.PurgePendingTo, cp.PurgePendingRows, rec.StartKey)
+	} else {
+		fmt.Printf("表 %s 上次删除的批次（主键 (%d, %d]）未生效，按原进度继续。\n",
+			t.Name, cp.PurgePendingFrom, cp.PurgePendingTo)
+	}
+	return &rec, nil
+}
+
 // RunPurge 执行删除动作：强制先校验，全部通过才按已校验主键清单分批删。
 // 支持中途中断后从进度文件续删；每批只按实际删除行数递减计数，不再重复全表统计。
 //
@@ -427,21 +460,12 @@ func RunPurge(ctx context.Context, db *sql.DB, cfg *Config, t *TableCfg, seed in
 
 	// 恢复"已发起但未确认"的批次：按源表在该区间还剩多少行判断删除是否已生效。
 	if cp != nil && cp.PurgePendingRows > 0 {
-		remaining, err := countRowsInKeyRange(ctx, db, t.Name, keyCol, t.Condition, cp.PurgePendingFrom, cp.PurgePendingTo)
-		if err != nil {
-			return fmt.Errorf("核对上次未确认的删除批次失败: %w", err)
-		}
-		rec, err := JudgePendingPurge(cp, remaining)
+		rec, err := recoverPendingPurgeBatch(ctx, db, t, keyCol, cp)
 		if err != nil {
 			return err
 		}
 		if rec.Applied {
 			startKey, deletedSoFar = rec.StartKey, rec.Deleted
-			fmt.Printf("表 %s 上次删除的批次（主键 (%d, %d]，%d 行）已确认生效，进度已推进。\n",
-				t.Name, cp.PurgePendingFrom, cp.PurgePendingTo, cp.PurgePendingRows)
-		} else {
-			fmt.Printf("表 %s 上次删除的批次（主键 (%d, %d]）未生效，重新执行这一批。\n",
-				t.Name, cp.PurgePendingFrom, cp.PurgePendingTo)
 		}
 	}
 
