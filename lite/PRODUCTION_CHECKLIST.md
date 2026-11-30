@@ -236,6 +236,8 @@ mysqldump --single-transaction <库> <归档表> > .\backup\<归档表>_verified
 
 ## 阶段 5：删除前二次确认（一票否决区）
 
+> **第二档精确闸门已内置在 purge 里**：阶段 4 的第一档校验通过后，`purge` 会自动再跑一遍数据库端全列精确比对（`gate`），逐块显示进度，任一差异即拒删。因此本阶段的"行数/金额汇总一致"是第一道关，`purge` 内置的精确闸门是第二道关，两道都过才真正删数据。若想单独先看精确结果，可在跑 `purge` 前手动执行一次 `-action gate -table <源表>`（只读、不删）。
+
 | 检查 | SQL / 命令 | 通过标准 | 不通过 |
 |---|---|---|---|
 | 5.1 行数 | `SELECT COUNT(*) FROM <源表> WHERE (<条件>); SELECT COUNT(*) FROM <归档表>;` | 相等 | 【停止】 |
@@ -243,6 +245,7 @@ mysqldump --single-transaction <库> <归档表> > .\backup\<归档表>_verified
 | 5.3 进度文件 | `Get-ChildItem .\migration-checkpoints` 后查看 `cp_<源表>.json` | `stage=copied`、`fingerprint` 与当前配置一致 | 指纹不同/状态异常 →【停止】，不得手改进度掩盖 |
 | 5.4 新写入 | `SELECT COUNT(*) FROM <源表> WHERE (<条件>) AND <主键> > <归档最大主键>;` | 0 | >0 →【停止】，重新 migrate |
 | 5.5 冻结仍有效 | 业务确认 + 监控 | 仍无写入 | 【停止】 |
+| 5.6 精确闸门 | `purge` 自动执行（或手动 `-action gate -table <源表>`），逐块进度 | 全部块一致、无差异块报告 | 有差异块 →【停止】，查 `gate_*.txt` 报告 |
 
 ---
 

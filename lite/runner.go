@@ -328,6 +328,17 @@ func DoVerify(ctx context.Context, db *sql.DB, cfg *Config, t *TableCfg, seed in
 	return nil
 }
 
+// pickVerifyDB 选择精确校验用的数据库连接：配了只读副本就用它，
+// 否则退回主库并明确提示，避免业务团队以为重活自动跑在副本上。
+// 第二档（gate）与第三档（deep）都走这里，purge 内置的闸门也一样。
+func pickVerifyDB(cfg *Config, mainDB *sql.DB) *sql.DB {
+	if cfg.RuntimeVerifyDB != nil {
+		return cfg.RuntimeVerifyDB
+	}
+	fmt.Println("提示: 未配置 database.verify_dsn，精确校验将直接跑在主库上；建议配置只读副本以避开主库负载。")
+	return mainDB
+}
+
 // hasNewWrites 检查是否有新数据落入归档范围。
 // 只看主键大于已归档最大主键的行，命中一条立即返回，走主键索引极快。
 func hasNewWrites(ctx context.Context, db *sql.DB, table, condition, keyCol string, maxArchived sql.NullInt64) (bool, error) {
@@ -485,6 +496,24 @@ func RunPurge(ctx context.Context, db *sql.DB, cfg *Config, t *TableCfg, seed in
 		_, _ = OutputReviewSQL(cfg.Output.Dir, t.Name, sqlText, time.Now())
 		return fmt.Errorf("删除前校验未通过，已停止；源表未做任何改动，请按复查 SQL 排查")
 	}
+
+	// 第二档精确闸门：删除是不可逆动作，先用数据库端全列反连接精确核对一遍。
+	// 走只读副本（若配置），逐块展示进度；发现任一差异立即拒删，源表一行不动。
+	fmt.Println("删除前执行第二档精确闸门（数据库端全列比对）……")
+	gateDB := pickVerifyDB(cfg, db)
+	gateOutcome, err := RunGate(ctx, gateDB, t, startKey)
+	if err != nil {
+		return fmt.Errorf("删除前精确闸门执行失败，已停止: %w", err)
+	}
+	if len(gateOutcome.DiffBlocks) > 0 {
+		gateReport := FormatGateVerdicts(gateOutcome)
+		path, werr := OutputGateReport(cfg.Output.Dir, t.Name, gateReport, time.Now())
+		if werr != nil {
+			return werr
+		}
+		return fmt.Errorf("删除前精确闸门发现 %d 块差异，已停止；源表未做任何改动，报告见 %s", len(gateOutcome.DiffBlocks), path)
+	}
+	fmt.Printf("删除前精确闸门通过：%d 块全部一致。\n", gateOutcome.Blocks)
 
 	archiveRows, err := countRows(ctx, db, t.ArchiveTable, "")
 	if err != nil {

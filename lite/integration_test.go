@@ -198,3 +198,82 @@ func itemStatus(r *PreflightResult, id string) PreflightStatus {
 	}
 	return ""
 }
+
+// TestIntegrationGateExact 验证第二档精确闸门在真实库上能抓到三类差异：
+// 源表独有行、归档独有行、字段不一致。
+func TestIntegrationGateExact(t *testing.T) {
+	db, ctx := openTestDB(t)
+
+	tbl := setupItTable(t, db, ctx, "gate")
+	arch := tbl + "_archive"
+	if _, err := db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE `%s` LIKE `%s`", arch, tbl)); err != nil {
+		t.Fatalf("建归档表失败: %v", err)
+	}
+	t.Cleanup(func() { _, _ = db.ExecContext(ctx, "DROP TABLE IF EXISTS `"+arch+"`") })
+
+	// 源表 4 行，归档表 4 行，其中：
+	//   主键 1、2 一致；主键 3 源表有归档无（源表独有）；
+	//   主键 4 归档有源表无（归档独有）；主键 5 两边都有但 amount 不同。
+	if _, err := db.ExecContext(ctx, fmt.Sprintf(
+		"INSERT INTO `%s` (id,amount,created_at) VALUES (1,10.00,'2024-01-01'),(2,20.00,'2024-01-01'),(3,30.00,'2024-01-01'),(5,50.00,'2024-01-01')", tbl)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, fmt.Sprintf(
+		"INSERT INTO `%s` (id,amount,created_at) VALUES (1,10.00,'2024-01-01'),(2,20.00,'2024-01-01'),(4,40.00,'2024-01-01'),(5,99.00,'2024-01-01')", arch)); err != nil {
+		t.Fatal(err)
+	}
+
+	tcfg := itTableCfg(tbl)
+	tcfg.Verify.BlockSize = 10
+	tcfg.Verify.BlockCountMax = 100
+	out, err := RunGate(ctx, db, tcfg, 0)
+	if err != nil {
+		t.Fatalf("精确闸门执行失败: %v", err)
+	}
+	if len(out.DiffBlocks) == 0 {
+		t.Fatal("应抓到差异，实际无差异块")
+	}
+	// 逐块汇总三类差异标志。
+	var sawSrc, sawArc, sawVal bool
+	for _, v := range out.DiffBlocks {
+		sawSrc = sawSrc || v.SourceOnly
+		sawArc = sawArc || v.ArchiveOnly
+		sawVal = sawVal || v.ValueDiff
+	}
+	if !sawSrc || !sawArc || !sawVal {
+		t.Fatalf("三类差异都应抓到，实际 src=%v arc=%v val=%v", sawSrc, sawArc, sawVal)
+	}
+}
+
+// TestIntegrationDeep 验证第三档全量取证在真实库上按主键归并，能抓到字段差异与整行缺失。
+func TestIntegrationDeep(t *testing.T) {
+	db, ctx := openTestDB(t)
+
+	tbl := setupItTable(t, db, ctx, "deep")
+	arch := tbl + "_archive"
+	if _, err := db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE `%s` LIKE `%s`", arch, tbl)); err != nil {
+		t.Fatalf("建归档表失败: %v", err)
+	}
+	t.Cleanup(func() { _, _ = db.ExecContext(ctx, "DROP TABLE IF EXISTS `"+arch+"`") })
+
+	if _, err := db.ExecContext(ctx, fmt.Sprintf(
+		"INSERT INTO `%s` (id,amount,created_at) VALUES (1,10.00,'2024-01-01'),(2,20.00,'2024-01-01'),(3,30.00,'2024-01-01')", tbl)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, fmt.Sprintf(
+		"INSERT INTO `%s` (id,amount,created_at) VALUES (1,10.00,'2024-01-01'),(2,22.00,'2024-01-01'),(4,40.00,'2024-01-01')", arch)); err != nil {
+		t.Fatal(err)
+	}
+
+	tcfg := itTableCfg(tbl)
+	tcfg.Verify.BlockSize = 10
+	tcfg.Verify.BlockCountMax = 100
+	out, err := RunDeep(ctx, db, tcfg, 0, 2)
+	if err != nil {
+		t.Fatalf("全量取证执行失败: %v", err)
+	}
+	// 主键 2 字段不同、主键 3 源表独有、主键 4 归档独有，共 3 处差异。
+	if len(out.Diffs) != 3 {
+		t.Fatalf("应抓到 3 处差异，实际 %d: %+v", len(out.Diffs), out.Diffs)
+	}
+}

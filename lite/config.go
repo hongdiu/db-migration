@@ -8,6 +8,7 @@
 package main
 
 import (
+	"database/sql"
 	"fmt"
 	"math"
 	"os"
@@ -31,13 +32,39 @@ type Config struct {
 	Database   DBConfig      `yaml:"database"`
 	Output     OutputConfig  `yaml:"output"`
 	Checkpoint CheckpointCfg `yaml:"checkpoint"`
+	Tuning     VerifyTuning  `yaml:"tuning"`
 	Tables     []TableCfg    `yaml:"tables"`
+	// RuntimeVerifyDB 是运行时打开的只读副本连接，不参与 YAML 解析，也不进表指纹。
+	// gate/deep 这两档重活优先走它；nil 表示用主库连接。
+	RuntimeVerifyDB *sql.DB `yaml:"-"`
 }
 
 type DBConfig struct {
 	DSN          string `yaml:"dsn"`
 	MaxOpenConns int    `yaml:"max_open_conns"`
 	MaxIdleConns int    `yaml:"max_idle_conns"`
+	// VerifyDSN 是可选的只读副本连接串，供 gate/deep 这两档重活使用。
+	// 不配则用主库连接并打印提示。库级配置，不进表指纹（不影响续跑）。
+	VerifyDSN string `yaml:"verify_dsn"`
+}
+
+// DeepParallelDefault 是全量取证的默认并发数；上限写死，防止压垮数据库。
+const (
+	DeepParallelDefault = 4
+	DeepParallelMax     = 16
+)
+
+// DeepParallel 是全量取证并发数，顶层配置，不进表指纹。
+// 用指针区分"未配置"与"显式配 0"（0 视为未配置，回落到默认值）。
+type VerifyTuning struct {
+	DeepParallel *int `yaml:"deep_parallel"`
+}
+
+func (v VerifyTuning) Parallel() int {
+	if v.DeepParallel == nil || *v.DeepParallel <= 0 {
+		return DeepParallelDefault
+	}
+	return *v.DeepParallel
 }
 
 type OutputConfig struct {
@@ -148,6 +175,9 @@ func (c *Config) applyDefaults() error {
 	}
 	if c.Database.MaxIdleConns <= 0 {
 		c.Database.MaxIdleConns = 5
+	}
+	if c.Tuning.DeepParallel != nil && *c.Tuning.DeepParallel > DeepParallelMax {
+		return fmt.Errorf("tuning.deep_parallel 不能超过 %d（防止并发压垮数据库）", DeepParallelMax)
 	}
 	if c.Output.Dir == "" {
 		c.Output.Dir = "./migration-output"

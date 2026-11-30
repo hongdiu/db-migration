@@ -57,14 +57,16 @@ func main() {
 
 func run() error {
 	configPath := flag.String("config", "config.yaml", "配置文件路径")
-	action := flag.String("action", "", "动作：migrate | verify | sample | purge | preflight")
+	action := flag.String("action", "", "动作：migrate | verify | sample | gate | deep | purge | preflight")
 	onlyTable := flag.String("table", "", "只处理指定表（可选，默认处理配置里的全部表）")
 	seed := flag.Int64("seed", -1, "抽样种子（verify/sample/purge 通用）：不指定则每次取当前时间戳，指定则固定便于复现")
 	force := flag.Bool("force", false, "放行默认被拒绝的危险操作（条件模式源表带不含主键列的唯一索引、全表模式源表带触发器/外键/非主键自增列、purge 关闭抽样）；仅在明确知情时使用。放行会记入断点目录的审计文件，续跑仍需再次显式放行")
 	flag.Parse()
 
-	if *action != "migrate" && *action != "verify" && *action != "sample" && *action != "purge" && *action != "preflight" {
-		return fmt.Errorf("-action 必须是 migrate、verify、sample、purge 或 preflight")
+	switch *action {
+	case "migrate", "verify", "sample", "gate", "deep", "purge", "preflight":
+	default:
+		return fmt.Errorf("-action 必须是 migrate、verify、sample、gate、deep、purge 或 preflight")
 	}
 	// -1 表示自动种子：纳秒时间戳保证连续执行也抽到不同的行。
 	sampleSeed := ResolveSampleSeed(*seed, time.Now().UnixNano())
@@ -77,6 +79,21 @@ func run() error {
 		return err
 	}
 	defer db.Close()
+
+	// 精确闸门与全量取证是重活，配了只读副本就走副本。
+	// 只在需要这两档动作时打开，避免日常 migrate/verify 也多占一个连接。
+	needsVerifyDB := *action == "gate" || *action == "deep" || *action == "purge"
+	if needsVerifyDB && cfg.Database.VerifyDSN != "" {
+		verifyCfg := cfg.Database
+		verifyCfg.DSN = cfg.Database.VerifyDSN
+		verifyDB, err := OpenDB(verifyCfg)
+		if err != nil {
+			return fmt.Errorf("连接只读副本失败: %w", err)
+		}
+		defer verifyDB.Close()
+		cfg.RuntimeVerifyDB = verifyDB
+		fmt.Println("精确校验使用只读副本。")
+	}
 
 	ctx := context.Background()
 	tables := selectTables(cfg.Tables, *onlyTable)
@@ -134,8 +151,8 @@ func processTable(ctx context.Context, db *sql.DB, cfg *Config, t *TableCfg, act
 			// 全表模式是原子改名，不走删除逻辑；预检只报告与改名相关的风险，
 			// 改名副作用由 migrate 的 -force 语义处置，这里不强制确认文件。
 			return RunPreflightFullTableAction(ctx, db, cfg, t)
-		case "verify", "sample", "purge":
-			return fmt.Errorf("%w: 全表模式是原子改名，没有搬运和删除，不需要 verify/sample/purge；请用 -action migrate", errActionNotApplicable)
+		case "verify", "sample", "gate", "deep", "purge":
+			return fmt.Errorf("%w: 全表模式是原子改名，没有搬运和删除，不需要该校验动作；请用 -action migrate", errActionNotApplicable)
 		}
 	case ModeConditional:
 		// 校验类动作一开始就打印种子；purge 成功路径不输出复查 SQL，靠这行留下记录。
@@ -251,6 +268,10 @@ func processTable(ctx context.Context, db *sql.DB, cfg *Config, t *TableCfg, act
 			return DoVerify(ctx, db, cfg, t, sampleSeed)
 		case "sample":
 			return DoSample(ctx, db, cfg, t, sampleSeed)
+		case "gate":
+			return DoGate(ctx, pickVerifyDB(cfg, db), cfg, t)
+		case "deep":
+			return DoDeep(ctx, pickVerifyDB(cfg, db), cfg, t)
 		case "preflight":
 			return RunPreflightAction(ctx, db, cfg, t)
 		case "purge":
