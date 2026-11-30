@@ -4,7 +4,10 @@
 //   - migrate：全表模式改名归档；条件模式分批搬到归档表（默认不删源）。
 //   - verify ：独立校验，产出复查 SQL（写文件 + 打控制台），只读不删。抽样种子每次不同。
 //   - sample ：独立随机抽样逐字段比对，每次执行换种子，可反复执行扩大抽查面；只读不删。
-//   - purge  ：删除源数据，内部强制先校验，通过后才按已校验主键清单分批删。
+//   - purge  ：删除源数据，内部强制先校验，通过后才按已校验主键清单分批删；
+//     删除前强制跑生产预检（一票否决 + 人工确认文件），不可 -force 绕过。
+//   - preflight：生产预检，只读不删。自动核对数据库事实（表结构/外键/触发器/索引/配置
+//     覆盖面/进度指纹），必须人工核实的项生成确认清单与确认文件模板，出报告。
 //
 // 用法：
 //
@@ -13,6 +16,7 @@
 //	dbmigration-lite -config config.yaml -action sample
 //	dbmigration-lite -config config.yaml -action sample -seed 12345   # 指定种子便于复现
 //	dbmigration-lite -config config.yaml -action purge
+//	dbmigration-lite -config config.yaml -action preflight -table <源表>   # 生产预检
 package main
 
 import (
@@ -53,14 +57,14 @@ func main() {
 
 func run() error {
 	configPath := flag.String("config", "config.yaml", "配置文件路径")
-	action := flag.String("action", "", "动作：migrate | verify | sample | purge")
+	action := flag.String("action", "", "动作：migrate | verify | sample | purge | preflight")
 	onlyTable := flag.String("table", "", "只处理指定表（可选，默认处理配置里的全部表）")
 	seed := flag.Int64("seed", -1, "抽样种子（verify/sample/purge 通用）：不指定则每次取当前时间戳，指定则固定便于复现")
 	force := flag.Bool("force", false, "放行默认被拒绝的危险操作（条件模式源表带不含主键列的唯一索引、全表模式源表带触发器/外键/非主键自增列、purge 关闭抽样）；仅在明确知情时使用。放行会记入断点目录的审计文件，续跑仍需再次显式放行")
 	flag.Parse()
 
-	if *action != "migrate" && *action != "verify" && *action != "sample" && *action != "purge" {
-		return fmt.Errorf("-action 必须是 migrate、verify、sample 或 purge")
+	if *action != "migrate" && *action != "verify" && *action != "sample" && *action != "purge" && *action != "preflight" {
+		return fmt.Errorf("-action 必须是 migrate、verify、sample、purge 或 preflight")
 	}
 	// -1 表示自动种子：纳秒时间戳保证连续执行也抽到不同的行。
 	sampleSeed := ResolveSampleSeed(*seed, time.Now().UnixNano())
@@ -126,6 +130,10 @@ func processTable(ctx context.Context, db *sql.DB, cfg *Config, t *TableCfg, act
 		switch action {
 		case "migrate":
 			return RunFullTable(ctx, db, cfg, t, force)
+		case "preflight":
+			// 全表模式是原子改名，不走删除逻辑；预检只报告与改名相关的风险，
+			// 改名副作用由 migrate 的 -force 语义处置，这里不强制确认文件。
+			return RunPreflightFullTableAction(ctx, db, cfg, t)
 		case "verify", "sample", "purge":
 			return fmt.Errorf("%w: 全表模式是原子改名，没有搬运和删除，不需要 verify/sample/purge；请用 -action migrate", errActionNotApplicable)
 		}
@@ -243,6 +251,8 @@ func processTable(ctx context.Context, db *sql.DB, cfg *Config, t *TableCfg, act
 			return DoVerify(ctx, db, cfg, t, sampleSeed)
 		case "sample":
 			return DoSample(ctx, db, cfg, t, sampleSeed)
+		case "preflight":
+			return RunPreflightAction(ctx, db, cfg, t)
 		case "purge":
 			return RunPurge(ctx, db, cfg, t, sampleSeed, force)
 		}

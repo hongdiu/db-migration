@@ -425,6 +425,12 @@ func RunPurge(ctx context.Context, db *sql.DB, cfg *Config, t *TableCfg, seed in
 		fmt.Printf("表 %s 已标记为删除完成，跳过；如需重做请删除进度文件。\n", t.Name)
 		return nil
 	}
+	// 生产预检门禁：对照《生产执行检查清单》的一票否决条目，代码能核对的自动查库判定，
+	// 必须人工核实的逐项校验确认文件（指纹绑定 + 确认人 + 全部确认）。未通过即拒绝，
+	// 本门禁不可用 -force 绕过；抽样关闭一项由下方的原有门禁按 -force 语义处理。
+	if err := enforcePreflightGate(ctx, db, cfg, t, fingerprint); err != nil {
+		return err
+	}
 	if err := JudgePurgeSamplingAllowed(t.Verify.SampleEnabled(), force); err != nil {
 		if notice := ForceAuditNoticeFrom(cfg.Checkpoint.Dir, t.Name, ForceScenePurgeSampling, fingerprint); notice != "" {
 			fmt.Println(notice)
