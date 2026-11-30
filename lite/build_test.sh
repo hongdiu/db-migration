@@ -17,6 +17,14 @@ go vet ./...
 echo "=== [3/4] go test 全量单元测试 ==="
 go test . -count=1 -timeout 120s
 
+echo "=== [3.5/4] 连库集成测试（设置 DB_MIGRATION_TEST_DSN 时启用，否则跳过） ==="
+if [ -n "${DB_MIGRATION_TEST_DSN:-}" ]; then
+  echo "检测到 DB_MIGRATION_TEST_DSN，运行连库集成测试。"
+  go test . -count=1 -timeout 180s -run 'TestIntegration' -v
+else
+  echo "未设置 DB_MIGRATION_TEST_DSN，连库集成测试跳过（单元测试仍全量运行）。"
+fi
+
 echo "=== [4/4] go build 构建可执行程序 ==="
 mkdir -p bin
 go build -o bin/dbmigration-lite .

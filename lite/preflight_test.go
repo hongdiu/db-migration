@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestJudgeInboundFKRules(t *testing.T) {
@@ -274,6 +275,9 @@ func TestPreflightResultVerdict(t *testing.T) {
 	if !r.HasFail() {
 		t.Fatal("存在非抽样否决项时 HasFail 应为 true")
 	}
+	if got := r.HardFailItems(); len(got) != 1 || got[0].ID != PreflightIDInboundFK {
+		t.Fatalf("HardFailItems 应只返回入向外键一项，实际 %v", got)
+	}
 }
 
 func TestBuildPreflightReportSections(t *testing.T) {
@@ -301,5 +305,90 @@ func TestBuildPreflightReportSections(t *testing.T) {
 	}
 	if strings.Contains(bad, "改为 true") {
 		t.Fatal("存在否决项时不应引导人工签字放行")
+	}
+}
+
+func TestBuildPreflightReportSamplingVerdict(t *testing.T) {
+	// 回归：仅抽样关闭时，报告的结论必须与门禁一致——不能写"禁止执行删除"，
+	// 但要如实提示 -force 放行，且仍引导人工确认（退出码 0、确认模板照常生成）。
+	onlySampling := &PreflightResult{Table: "orders", Mode: ModeConditional, Items: []PreflightItem{
+		{ID: PreflightIDPKShape, Title: "主键形态", Status: PreflightPass, Detail: "单列整型主键 id"},
+		{ID: PreflightIDSampling, Title: "抽样", Status: PreflightFail, Detail: "抽样已关闭"},
+		{ID: "", Title: ManualFreezeWrites.Title, Status: PreflightManual, Detail: ManualFreezeWrites.How},
+	}}
+	report := BuildPreflightReport(onlySampling, []ManualItem{ManualFreezeWrites}, "/tmp/confirm_orders.json")
+	if strings.Contains(report, "禁止执行删除") {
+		t.Fatalf("仅抽样关闭时报告不应写禁止执行删除（与门禁/退出码矛盾）:\n%s", report)
+	}
+	if !strings.Contains(report, "-force") {
+		t.Fatalf("仅抽样关闭时报告应说明 -force 放行:\n%s", report)
+	}
+	if !strings.Contains(report, "confirm_orders.json") {
+		t.Fatalf("仅抽样关闭时仍应给出人工确认文件指引:\n%s", report)
+	}
+
+	// 抽样关闭叠加硬否决：硬否决主导，必须禁止执行，且不引导签字。
+	mixed := &PreflightResult{Table: "orders", Mode: ModeConditional, Items: []PreflightItem{
+		{ID: PreflightIDSampling, Title: "抽样", Status: PreflightFail, Detail: "抽样已关闭"},
+		{ID: PreflightIDInboundFK, Title: "入向外键", Status: PreflightFail, Detail: "级联外键"},
+	}}
+	bad := BuildPreflightReport(mixed, nil, "")
+	if !strings.Contains(bad, "禁止执行删除") {
+		t.Fatalf("存在硬否决项时报告必须禁止执行删除:\n%s", bad)
+	}
+	if strings.Contains(bad, "改为 true") {
+		t.Fatal("存在硬否决项时不应引导人工签字放行")
+	}
+}
+
+func TestHasProcessPrivilege(t *testing.T) {
+	// 全局 PROCESS 或 ALL/ALL PRIVILEGES（ON *.*）算有权限。
+	for _, g := range []string{
+		"GRANT PROCESS ON *.* TO 'u'@'%'",
+		"GRANT SELECT, PROCESS ON *.* TO 'u'@'%'",
+		"GRANT ALL PRIVILEGES ON *.* TO 'u'@'%' WITH GRANT OPTION",
+		"GRANT ALL ON *.* TO 'u'@'%'",
+		"grant process on *.* to 'u'@'%'",
+	} {
+		if !HasProcessPrivilege([]string{g}) {
+			t.Errorf("应识别出全局 PROCESS 权限: %s", g)
+		}
+	}
+	// 库级/表级授权、仅 USAGE、角色名、空清单都算无权限，调用方须降级人工确认。
+	for _, g := range []string{
+		"GRANT PROCESS ON `db`.* TO 'u'@'%'",
+		"GRANT SELECT ON db.t TO 'u'@'%'",
+		"GRANT USAGE ON *.* TO 'u'@'%'",
+		"GRANT 'readonly' TO 'u'@'%'",
+		"",
+	} {
+		if HasProcessPrivilege([]string{g}) {
+			t.Errorf("不应识别为有 PROCESS 权限: %s", g)
+		}
+	}
+	if HasProcessPrivilege(nil) {
+		t.Error("空权限清单不应判定为有 PROCESS 权限")
+	}
+	// 混合清单：任一行命中即算有权限（SHOW GRANTS 常有多行）。
+	mixed := []string{
+		"GRANT USAGE ON *.* TO 'u'@'%'",
+		"GRANT SELECT ON `db`.* TO 'u'@'%'",
+		"GRANT PROCESS ON *.* TO 'u'@'%'",
+	}
+	if !HasProcessPrivilege(mixed) {
+		t.Error("多行清单中含全局 PROCESS 应判定为有权限")
+	}
+}
+
+func TestWritePreflightReportFilenameUsesMillisecond(t *testing.T) {
+	at := time.Date(2026, 11, 30, 20, 11, 52, 987654321, time.UTC)
+	dir := t.TempDir()
+	r := &PreflightResult{Table: "orders", Mode: ModeConditional}
+	path, err := writePreflightReport(dir, r, nil, "", at)
+	if err != nil {
+		t.Fatalf("写预检报告失败: %v", err)
+	}
+	if got, want := filepath.Base(path), "preflight_orders_20261130_201152_987.md"; got != want {
+		t.Fatalf("预检报告文件名应为 %q，实际 %q", want, got)
 	}
 }

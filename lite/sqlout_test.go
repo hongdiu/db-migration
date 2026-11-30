@@ -3,9 +3,9 @@ package main
 import (
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestBuildReviewSQLByType(t *testing.T) {
@@ -126,7 +126,7 @@ func TestBuildSampleReviewSQL(t *testing.T) {
 
 func TestOutputSampleSQLNameHasSeed(t *testing.T) {
 	dir := t.TempDir()
-	path, err := OutputSampleSQL(dir, "orders", 4242, "SELECT 1;\n")
+	path, err := OutputSampleSQL(dir, "orders", 4242, "SELECT 1;\n", time.Now())
 	if err != nil {
 		t.Fatalf("输出失败: %v", err)
 	}
@@ -140,7 +140,7 @@ func TestOutputSampleSQLNameHasSeed(t *testing.T) {
 
 func TestOutputReviewSQLWritesFile(t *testing.T) {
 	dir := t.TempDir()
-	path, err := OutputReviewSQL(dir, "orders", "SELECT 1;\n")
+	path, err := OutputReviewSQL(dir, "orders", "SELECT 1;\n", time.Now())
 	if err != nil {
 		t.Fatalf("输出失败: %v", err)
 	}
@@ -159,24 +159,37 @@ func TestOutputReviewSQLWritesFile(t *testing.T) {
 	}
 }
 
-// 复查 SQL 文件名的时间戳必须精确到毫秒：秒级时间戳下，同一秒内的多次输出
-// （如对同一张表先 verify 再触发 purge 失败输出）会互相覆盖，前一份复查 SQL 丢失。
+// 文件名时间戳必须是真实毫秒，不能是字面量 "_000"：
+// 早先 "_000" 在 Go 格式串里不是毫秒占位符，文件名恒以 _000 结尾，同秒内多次输出互相覆盖。
+// 这里用固定时间精确断言整段文件名，旧正则 \\d{3} 会把字面量 000 误判为通过。
 func TestOutputSQLFilenamesUseMillisecondTimestamp(t *testing.T) {
+	at := time.Date(2026, 11, 30, 20, 11, 52, 123456789, time.UTC)
+	// 先直接断言共享时间戳函数，固定输出应为 20261130_201152_123。
+	if got, want := fileStamp(at), "20261130_201152_123"; got != want {
+		t.Fatalf("fileStamp 应输出真实毫秒 %q，实际 %q", want, got)
+	}
+
 	dir := t.TempDir()
-	reviewPath, err := OutputReviewSQL(dir, "orders", "SELECT 1;\n")
+	reviewPath, err := OutputReviewSQL(dir, "orders", "SELECT 1;\n", at)
 	if err != nil {
 		t.Fatalf("输出复查 SQL 失败: %v", err)
 	}
-	reviewRe := regexp.MustCompile(`^review_orders_\d{8}_\d{6}_\d{3}\.sql$`)
-	if !reviewRe.MatchString(filepath.Base(reviewPath)) {
-		t.Fatalf("复查 SQL 文件名应含毫秒级时间戳: %s", filepath.Base(reviewPath))
+	if got, want := filepath.Base(reviewPath), "review_orders_20261130_201152_123.sql"; got != want {
+		t.Fatalf("复查 SQL 文件名应为 %q，实际 %q", want, got)
 	}
-	samplePath, err := OutputSampleSQL(dir, "orders", 4242, "SELECT 1;\n")
+	samplePath, err := OutputSampleSQL(dir, "orders", 4242, "SELECT 1;\n", at)
 	if err != nil {
 		t.Fatalf("输出抽样 SQL 失败: %v", err)
 	}
-	sampleRe := regexp.MustCompile(`^sample_orders_seed4242_\d{8}_\d{6}_\d{3}\.sql$`)
-	if !sampleRe.MatchString(filepath.Base(samplePath)) {
-		t.Fatalf("抽样 SQL 文件名应含毫秒级时间戳: %s", filepath.Base(samplePath))
+	if got, want := filepath.Base(samplePath), "sample_orders_seed4242_20261130_201152_123.sql"; got != want {
+		t.Fatalf("抽样 SQL 文件名应为 %q，实际 %q", want, got)
+	}
+
+	// 同一秒内不同毫秒必须产出不同文件名，否则仍会互相覆盖。
+	dir2 := t.TempDir()
+	p1, _ := OutputReviewSQL(dir2, "orders", "A;\n", at)
+	p2, _ := OutputReviewSQL(dir2, "orders", "B;\n", at.Add(5*time.Millisecond))
+	if p1 == p2 {
+		t.Fatalf("同秒不同毫秒的文件名不应相同: %s", p1)
 	}
 }

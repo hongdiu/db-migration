@@ -51,10 +51,28 @@ type PreflightResult struct {
 	Items       []PreflightItem
 }
 
-// HasFail 是否存在一票否决项（抽样关闭一项由调用方按原有 -force 语义单独处理）。
-func (r *PreflightResult) HasFail() bool {
+// HardFailItems 返回不可绕过的一票否决项。
+// 抽样关闭一项标为否决级，但走 purge 原有 -force 语义，不属于硬否决。
+// 门禁判定、退出码、报告结论三处共用这一份口径，避免同一项在报告和工具里结论相反。
+func (r *PreflightResult) HardFailItems() []PreflightItem {
+	var out []PreflightItem
 	for _, item := range r.Items {
 		if item.Status == PreflightFail && item.ID != PreflightIDSampling {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+// HasFail 是否存在不可绕过的一票否决项。
+func (r *PreflightResult) HasFail() bool {
+	return len(r.HardFailItems()) > 0
+}
+
+// hasSamplingFail 抽样是否被关掉（否决级提示，但按 -force 语义处理）。
+func hasSamplingFail(r *PreflightResult) bool {
+	for _, item := range r.Items {
+		if item.ID == PreflightIDSampling && item.Status == PreflightFail {
 			return true
 		}
 	}
@@ -365,7 +383,9 @@ type LongTrxInfo struct {
 	Query    string
 }
 
-// probeLongTransactions 查询当前运行中的事务（需 PROCESS/相应权限；查不了时返回错误，由调用方降级为人工确认）。
+// probeLongTransactions 查询当前运行中的事务。
+// 注意：无 PROCESS 权限时本查询通常不报错，只返回当前账号自己的事务；
+// 因此"查得到且列表为空"并不等于"没有长事务"。调用方必须先用 HasProcessPrivilege 校验权限。
 func probeLongTransactions(ctx context.Context, db *sql.DB) ([]LongTrxInfo, error) {
 	rows, err := db.QueryContext(ctx, `
 		SELECT trx_mysql_thread_id, TIMESTAMPDIFF(SECOND, trx_started, NOW()), IFNULL(trx_query, '')
@@ -461,6 +481,39 @@ func probeGrants(ctx context.Context, db *sql.DB) ([]string, error) {
 		out = append(out, g)
 	}
 	return out, rows.Err()
+}
+
+// HasProcessPrivilege 从 SHOW GRANTS FOR CURRENT_USER() 的输出判断当前账号是否持有
+// 全局 PROCESS 权限——这是查询 information_schema.INNODB_TRX 全部事务的前提。
+// 只有 ON *.* 的授权才算；库级/表级授权不可能包含 PROCESS。
+//
+// 保守原则：MySQL 8.0 经角色继承的权限可能不展开在 CURRENT_USER() 输出里。
+// 识别不到时返回 false，调用方据此降级为人工确认——宁可多核实一次，
+// 也不能把"只看得到自己事务的空列表"误判成"当前没有长事务"而静默放行。
+func HasProcessPrivilege(grants []string) bool {
+	for _, g := range grants {
+		upper := strings.ToUpper(g)
+		on := strings.Index(upper, " ON ")
+		to := strings.Index(upper, " TO ")
+		if on < 0 || to < on || !strings.HasPrefix(upper, "GRANT ") {
+			continue
+		}
+		// 全局授权范围：ON *.*（兼容反引号写法）。
+		scope := strings.TrimSpace(upper[on+len(" ON ") : to])
+		scope = strings.ReplaceAll(scope, "`", "")
+		if scope != "*.*" {
+			continue
+		}
+		// 权限列表：GRANT 之后、ON 之前，按逗号切分逐项比对。
+		privs := strings.TrimSpace(upper[len("GRANT "):on])
+		for _, p := range strings.Split(privs, ",") {
+			switch strings.TrimSpace(p) {
+			case "PROCESS", "ALL", "ALL PRIVILEGES":
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ============ 预检主流程（条件模式） ============
@@ -615,28 +668,39 @@ func RunPreflight(ctx context.Context, db *sql.DB, cfg *Config, t *TableCfg) (*P
 			fmt.Sprintf("临时空表 %s 残留，请先清理", emptyTable), "")
 	}
 
-	// 10. 长事务（清单 1.7）：查不了（权限不足）时降级为人工确认，绝不静默放行。
-	trxList, err := probeLongTransactions(ctx, db)
-	if err != nil {
+	// 10. 长事务（清单 1.7）：INNODB_TRX 对无 PROCESS 权限的账号不报错，只返回本账号自己的事务，
+	//     空列表不能当成"没有长事务"。先用权限清单确认能看全部事务，看不了就降级人工确认。
+	grants, grantsErr := probeGrants(ctx, db)
+	switch {
+	case grantsErr != nil:
 		add(PreflightIDLongTrx, "长事务", PreflightManual,
-			"无法查询事务列表（权限不足："+err.Error()+"），请人工执行 information_schema.INNODB_TRX 查询核对", ManualLongTrx.ID)
-	} else {
-		var long []string
-		for _, trx := range trxList {
-			if trx.Seconds > longTrxSecondsThreshold {
-				q := trx.Query
-				if len(q) > 80 {
-					q = q[:80] + "…"
-				}
-				long = append(long, fmt.Sprintf("线程 %d 已运行 %d 秒（%s）", trx.ThreadID, trx.Seconds, q))
-			}
-		}
-		if len(long) > 0 {
+			"无法读取账号权限（"+grantsErr.Error()+"），不能确认能否查询全部事务；请人工执行 information_schema.INNODB_TRX 核对", ManualLongTrx.ID)
+	case !HasProcessPrivilege(grants):
+		add(PreflightIDLongTrx, "长事务", PreflightManual,
+			"当前账号无全局 PROCESS 权限：information_schema.INNODB_TRX 只返回本账号自己的事务，无法据此判断有无其他长事务；请人工查询核对", ManualLongTrx.ID)
+	default:
+		trxList, err := probeLongTransactions(ctx, db)
+		if err != nil {
 			add(PreflightIDLongTrx, "长事务", PreflightManual,
-				"存在超过 %d 秒的长事务：\n  - "+strings.Join(long, "\n  - "), ManualLongTrx.ID)
+				"无法查询事务列表（"+err.Error()+"），请人工执行 information_schema.INNODB_TRX 查询核对", ManualLongTrx.ID)
 		} else {
-			add(PreflightIDLongTrx, "长事务", PreflightPass,
-				fmt.Sprintf("当前 %d 个事务均不超过 %d 秒", len(trxList), longTrxSecondsThreshold), "")
+			var long []string
+			for _, trx := range trxList {
+				if trx.Seconds > longTrxSecondsThreshold {
+					q := trx.Query
+					if len(q) > 80 {
+						q = q[:80] + "…"
+					}
+					long = append(long, fmt.Sprintf("线程 %d 已运行 %d 秒（%s）", trx.ThreadID, trx.Seconds, q))
+				}
+			}
+			if len(long) > 0 {
+				add(PreflightIDLongTrx, "长事务", PreflightManual,
+					fmt.Sprintf("存在超过 %d 秒的长事务：\n  - %s", longTrxSecondsThreshold, strings.Join(long, "\n  - ")), ManualLongTrx.ID)
+			} else {
+				add(PreflightIDLongTrx, "长事务", PreflightPass,
+					fmt.Sprintf("已确认可查询全部事务；当前 %d 个事务均不超过 %d 秒", len(trxList), longTrxSecondsThreshold), "")
+			}
 		}
 	}
 
@@ -668,11 +732,10 @@ func RunPreflight(ctx context.Context, db *sql.DB, cfg *Config, t *TableCfg) (*P
 			float64(dataBytes)/1024/1024, float64(idxBytes)/1024/1024, float64(dataBytes+idxBytes)*1.2/1024/1024),
 		ManualCapacity.ID)
 
-	// 13. 账号权限（清单 2.6）：能读就贴出来给人对照，读不了转人工。
-	grants, err := probeGrants(ctx, db)
-	if err != nil {
+	// 13. 账号权限（清单 2.6）：复用第 10 条已读取的权限清单，不重复查库。
+	if grantsErr != nil {
 		add(PreflightIDGrants, "账号权限", PreflightManual,
-			"无法读取权限（"+err.Error()+"），请人工执行 SHOW GRANTS FOR CURRENT_USER() 核对", ManualGrants.ID)
+			"无法读取权限（"+grantsErr.Error()+"），请人工执行 SHOW GRANTS FOR CURRENT_USER() 核对", ManualGrants.ID)
 	} else {
 		add(PreflightIDGrants, "账号权限", PreflightManual,
 			"当前账号权限：\n  - "+strings.Join(grants, "\n  - ")+"\n请对照清单核对是否满足最小权限", ManualGrants.ID)
@@ -711,9 +774,14 @@ func BuildPreflightReport(r *PreflightResult, required []ManualItem, confirmPath
 		}
 	}
 	sb.WriteString(fmt.Sprintf("\n## 小结：通过 %d 项，一票否决 %d 项，需人工确认 %d 项\n", pass, fail, manual))
-	if fail > 0 {
-		sb.WriteString("\n存在一票否决项，禁止执行删除；逐项处置后再跑一次预检。\n")
+	// 结论口径必须与门禁（HasFail / enforcePreflightGate）一致：
+	// 抽样关闭是一票否决级提示，但走 -force 语义，不构成"禁止执行删除"的硬否决。
+	if r.HasFail() {
+		sb.WriteString("\n存在不可绕过的一票否决项，禁止执行删除；逐项处置后再跑一次预检。\n")
 		return sb.String()
+	}
+	if samplingFail := hasSamplingFail(r); samplingFail {
+		sb.WriteString("\n抽样已关闭（一票否决级提示，可 -force 放行，会记入审计）：删除默认被拒，需显式加 -force。\n")
 	}
 	if manual > 0 {
 		sb.WriteString("\n## 需人工确认的项\n\n")
@@ -729,12 +797,12 @@ func BuildPreflightReport(r *PreflightResult, required []ManualItem, confirmPath
 	return sb.String()
 }
 
-// writePreflightReport 把报告写入输出目录（毫秒时间戳避免同秒覆盖）。
-func writePreflightReport(outputDir string, r *PreflightResult, required []ManualItem, confirmPath string) (string, error) {
+// writePreflightReport 把报告写入输出目录（毫秒时间戳避免同秒覆盖）。at 由调用方传入，便于测试精确断言。
+func writePreflightReport(outputDir string, r *PreflightResult, required []ManualItem, confirmPath string, at time.Time) (string, error) {
 	if err := os.MkdirAll(outputDir, 0755); err != nil {
 		return "", fmt.Errorf("创建输出目录失败: %w", err)
 	}
-	name := fmt.Sprintf("preflight_%s_%s.md", r.Table, time.Now().Format("20060102_150405_000"))
+	name := fmt.Sprintf("preflight_%s_%s.md", safeFileComponent(r.Table), fileStamp(at))
 	path := filepath.Join(outputDir, name)
 	content := BuildPreflightReport(r, required, confirmPath)
 	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
@@ -757,7 +825,7 @@ type ManualConfirmation struct {
 }
 
 func manualConfirmPath(dir, table string) string {
-	return filepath.Join(dir, fmt.Sprintf("confirm_%s.json", table))
+	return filepath.Join(dir, fmt.Sprintf("confirm_%s.json", safeFileComponent(table)))
 }
 
 // LoadManualConfirmation 读取确认文件；不存在返回 nil, nil。
@@ -805,6 +873,10 @@ func JudgeManualConfirmation(conf *ManualConfirmation, fingerprint string, requi
 	return nil
 }
 
+// maxConfirmItems 是人工确认文件允许的最大条目数。
+// 清单里的确认项是固定集合（十余项），超限说明文件被异常写入，拒绝继续合并以免失控。
+const maxConfirmItems = 200
+
 // WriteConfirmTemplate 生成（或更新）确认文件。
 //   - 指纹一致且文件已存在：**合并**本次预检新增的确认项，保留人工已填写的
 //     确认值、确认人与时间。不合并的话，preflight 之后数据库状态变化（如 purge 时
@@ -830,6 +902,9 @@ func WriteConfirmTemplate(dir, table, fingerprint string, required []ManualItem)
 		}
 	} else if !os.IsNotExist(err) {
 		return "", fmt.Errorf("读取旧确认文件失败: %w", err)
+	}
+	if len(required) > maxConfirmItems {
+		return "", fmt.Errorf("本次预检需人工确认 %d 项，超过确认文件条目上限 %d，拒绝生成模板", len(required), maxConfirmItems)
 	}
 	conf := ManualConfirmation{
 		Table:       table,
@@ -863,6 +938,10 @@ func mergeConfirmItems(path string, existing ManualConfirmation, required []Manu
 	changed := false
 	for _, item := range required {
 		if _, ok := existing.Items[item.ID]; !ok {
+			if len(existing.Items) >= maxConfirmItems {
+				return "", fmt.Errorf("确认文件 %s 已有 %d 条（上限 %d），拒绝继续合并新项；"+
+					"请人工清理已不再适用的条目后重试", path, len(existing.Items), maxConfirmItems)
+			}
 			existing.Items[item.ID] = false
 			existing.Guide[item.ID] = item.Title + "：" + item.How
 			changed = true
@@ -896,12 +975,7 @@ func enforcePreflightGate(ctx context.Context, db *sql.DB, cfg *Config, t *Table
 	if err != nil {
 		return fmt.Errorf("生产预检执行失败: %w", err)
 	}
-	var fails []PreflightItem
-	for _, item := range result.Items {
-		if item.Status == PreflightFail && item.ID != PreflightIDSampling {
-			fails = append(fails, item)
-		}
-	}
+	fails := result.HardFailItems()
 	if len(fails) > 0 {
 		var sb strings.Builder
 		sb.WriteString("生产预检发现一票否决项，禁止删除（本门禁不可用 -force 绕过）：")
@@ -938,7 +1012,7 @@ func RunPreflightAction(ctx context.Context, db *sql.DB, cfg *Config, t *TableCf
 	confirmPath := manualConfirmPath(cfg.Checkpoint.Dir, t.Name)
 	if result.HasFail() {
 		// 有否决项时不生成确认模板：先把事实问题处置掉，否则模板是无效签字的诱饵。
-		reportPath, err := writePreflightReport(cfg.Output.Dir, result, nil, confirmPath)
+		reportPath, err := writePreflightReport(cfg.Output.Dir, result, nil, confirmPath, time.Now())
 		if err != nil {
 			return err
 		}
@@ -949,7 +1023,7 @@ func RunPreflightAction(ctx context.Context, db *sql.DB, cfg *Config, t *TableCf
 	if err != nil {
 		return err
 	}
-	reportPath, err := writePreflightReport(cfg.Output.Dir, result, required, confirmWritten)
+	reportPath, err := writePreflightReport(cfg.Output.Dir, result, required, confirmWritten, time.Now())
 	if err != nil {
 		return err
 	}
@@ -1028,7 +1102,7 @@ func RunPreflightFullTableAction(ctx context.Context, db *sql.DB, cfg *Config, t
 			Status: PreflightPass, Detail: "无触发器/外键/非主键自增列，改名无副作用"})
 	}
 
-	reportPath, err := writePreflightReport(cfg.Output.Dir, result, nil, "")
+	reportPath, err := writePreflightReport(cfg.Output.Dir, result, nil, "", time.Now())
 	if err != nil {
 		return err
 	}

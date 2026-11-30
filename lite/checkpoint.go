@@ -105,6 +105,13 @@ func JudgePendingPurge(cp *Checkpoint, remaining int64) (PurgeRecovery, error) {
 	}
 }
 
+// ShouldSkipWhenPurged 判断"删除已完成、无需再做"是否成立。
+// sample 与 purge 必须共用这一判定：只有进度处于 purged 且指纹与当前配置一致才算完成。
+// 指纹不一致说明进度属于另一份配置，此时源表可能仍有数据，不能据此跳过或声称"源表已无数据"。
+func ShouldSkipWhenPurged(cp *Checkpoint, fingerprint string) bool {
+	return cp != nil && cp.Stage == "purged" && cp.Fingerprint == fingerprint
+}
+
 // SampleStartKeyWithPending 计算"限定抽样范围"用的起点，处理未确认的删除意图。
 //
 // 背景：purge 死在 DELETE 已提交、确认落盘之前时，进度文件里留着一条已生效但
@@ -128,6 +135,10 @@ const (
 	ForceScenePurgeSampling    = "删除-抽样关闭"
 )
 
+// maxForceAuditRecords 是单个 -force 审计文件保留的记录条数上限。
+// 达到上限后拒绝继续写入并提示人工归档，绝不静默丢弃旧记录。
+const maxForceAuditRecords = 1000
+
 // ForceRecord 是一条 -force 放行审计，只记录事实，不参与任何放行判定。
 type ForceRecord struct {
 	Scene       string `json:"scene"`       // 放行场景
@@ -138,7 +149,7 @@ type ForceRecord struct {
 // forceAuditPath 返回审计文件路径。与进度文件同目录但单独存放，
 // 避免每次写进度时把历史放行记录冲掉。
 func forceAuditPath(dir, table string) string {
-	return filepath.Join(dir, fmt.Sprintf("force_%s.json", table))
+	return filepath.Join(dir, fmt.Sprintf("force_%s.json", safeFileComponent(table)))
 }
 
 // RecordForce 追加一条 -force 放行审计。
@@ -156,6 +167,10 @@ func RecordForce(dir, table, scene, fingerprint string, at time.Time) error {
 		}
 	} else if !os.IsNotExist(err) {
 		return fmt.Errorf("读取 -force 审计文件失败: %w", err)
+	}
+	if len(records) >= maxForceAuditRecords {
+		return fmt.Errorf("-force 审计文件 %s 已有 %d 条记录（上限 %d），拒绝继续追加以免审计留痕被截断；"+
+			"请把旧文件改名归档后重试", path, len(records), maxForceAuditRecords)
 	}
 	records = append(records, ForceRecord{Scene: scene, Fingerprint: fingerprint, At: at.Format(time.RFC3339)})
 	out, err := json.MarshalIndent(records, "", "  ")
@@ -220,7 +235,7 @@ func ConfigFingerprint(t TableCfg) string {
 }
 
 func checkpointPath(dir, table string) string {
-	return filepath.Join(dir, fmt.Sprintf("cp_%s.json", table))
+	return filepath.Join(dir, fmt.Sprintf("cp_%s.json", safeFileComponent(table)))
 }
 
 // LoadCheckpoint 读取进度；文件不存在返回 nil, nil。

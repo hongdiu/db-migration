@@ -30,10 +30,18 @@ func TestVerifyConclusionCallsOutDisabledSampling(t *testing.T) {
 		!strings.Contains(both, "抽样已关闭") {
 		t.Fatalf("两项都缺时结论应点明两处缺口: %s", both)
 	}
-	notice := SamplingDisabledNotice("orders", "verify")
-	for _, want := range []string{"orders", "verify", "sample_rounds", "行级错位", "逐字段抽查"} {
+	// verify 的缺口提示只在结论里出现一次，不再另打 SamplingDisabledNotice。
+	// 结论必须带齐配置字段名与漏检场景，避免删掉单独提示后信息丢失。
+	for _, want := range []string{"sample_rounds", "行级错位", "逐字段抽查"} {
+		if !strings.Contains(noSample, want) {
+			t.Fatalf("verify 结论应包含 %q，实际: %s", want, noSample)
+		}
+	}
+	// SamplingDisabledNotice 保留给 purge 使用。
+	notice := SamplingDisabledNotice("orders", "purge")
+	for _, want := range []string{"orders", "purge", "行级错位", "逐字段抽查"} {
 		if !strings.Contains(notice, want) {
-			t.Fatalf("统一提示缺少 %q: %s", want, notice)
+			t.Fatalf("purge 统一提示缺少 %q: %s", want, notice)
 		}
 	}
 }

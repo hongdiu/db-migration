@@ -193,3 +193,20 @@ func TestConfigFingerprintSensitivity(t *testing.T) {
 		t.Fatal("校验字段变化应改变指纹")
 	}
 }
+
+func TestShouldSkipWhenPurged(t *testing.T) {
+	// 只有 purged 且指纹一致才算删除完成。sample 与 purge 共用此判定，
+	// 避免配置改过之后 sample 仍按旧进度跳过并误报"源表已无数据"。
+	if ShouldSkipWhenPurged(nil, "fp") {
+		t.Fatal("无进度文件不应跳过")
+	}
+	if ShouldSkipWhenPurged(&Checkpoint{Stage: "purged", Fingerprint: "fp"}, "fp") != true {
+		t.Fatal("purged 且指纹一致应跳过")
+	}
+	if ShouldSkipWhenPurged(&Checkpoint{Stage: "purged", Fingerprint: "old"}, "fp") {
+		t.Fatal("指纹不一致不应跳过")
+	}
+	if ShouldSkipWhenPurged(&Checkpoint{Stage: "purging", Fingerprint: "fp"}, "fp") {
+		t.Fatal("删除进行中不应跳过")
+	}
+}

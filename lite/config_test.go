@@ -229,10 +229,24 @@ func TestFullTableTempNameLength(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "64") {
 		t.Fatalf("超长表名应在校验阶段被拒绝并说明上限，实际 %v", err)
 	}
-	// 条件模式不建临时空表，不受此限制。
+	// 条件模式不建临时空表，60 字符源表名仍在 64 上限内，应允许。
 	_, err = LoadConfig(writeTempConfig(t, base+strings.Repeat("c", 60)+"\n    mode: conditional\n    archive_table: c_archive\n    condition: 'id>0'\n"))
 	if err != nil {
-		t.Fatalf("条件模式不建临时表，不应受限: %v", err)
+		t.Fatalf("条件模式不建临时表，60 字符表名不应受限: %v", err)
+	}
+	// 回归：两种模式的 name 与 archive_table 都必须在 64 字符内。
+	tooLong := strings.Repeat("d", 65)
+	_, err = LoadConfig(writeTempConfig(t, base+tooLong+"\n    mode: conditional\n    archive_table: c_archive\n    condition: 'id>0'\n"))
+	if err == nil || !strings.Contains(err.Error(), "name") {
+		t.Fatalf("条件模式 65 字符源表名应被拒绝，实际 %v", err)
+	}
+	_, err = LoadConfig(writeTempConfig(t, base+"src\n    mode: conditional\n    archive_table: "+tooLong+"\n    condition: 'id>0'\n"))
+	if err == nil || !strings.Contains(err.Error(), "archive_table") {
+		t.Fatalf("65 字符归档表名应被拒绝，实际 %v", err)
+	}
+	_, err = LoadConfig(writeTempConfig(t, base+"src\n    mode: full_table\n    archive_table: "+tooLong+"\n"))
+	if err == nil || !strings.Contains(err.Error(), "archive_table") {
+		t.Fatalf("全表模式 65 字符归档表名应被拒绝，实际 %v", err)
 	}
 }
 

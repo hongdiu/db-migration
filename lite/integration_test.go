@@ -1,0 +1,200 @@
+// 连库集成测试：在真实 MySQL 上验证 preflight 门禁依赖的探测 SQL 与判定是否被正确串起来。
+//
+// 无 DB_MIGRATION_TEST_DSN 时全部跳过，保证没有 MySQL 的机器也能跑 build_test.sh。
+// 设置 DSN 后才会连库；测试自建临时表并在结束时清理，不碰已有业务表。
+// DSN 指向的账号需要有建表权限；PROCESS 权限不是必需的——无权限时预检应降级为人工确认，
+// 这本身也是本测试要覆盖的一个分支。
+package main
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+)
+
+// openTestDB 连库；未配置 DSN 时跳过整个测试。
+func openTestDB(t *testing.T) (*sql.DB, context.Context) {
+	t.Helper()
+	dsn := os.Getenv("DB_MIGRATION_TEST_DSN")
+	if strings.TrimSpace(dsn) == "" {
+		t.Skip("未设置 DB_MIGRATION_TEST_DSN，跳过连库集成测试")
+	}
+	db, err := OpenDB(DBConfig{DSN: dsn, MaxOpenConns: 3, MaxIdleConns: 1})
+	if err != nil {
+		t.Fatalf("连接测试库失败: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	t.Cleanup(cancel)
+	return db, ctx
+}
+
+// setupItTable 建一张测试用的源表，返回表名；测试结束自动删除。
+func setupItTable(t *testing.T, db *sql.DB, ctx context.Context, suffix string) string {
+	t.Helper()
+	table := fmt.Sprintf("it_pf_%s_%d", suffix, time.Now().UnixNano()%1000000000)
+	drop := func(name string) { _, _ = db.ExecContext(ctx, "DROP TABLE IF EXISTS `"+name+"`") }
+	drop(table)
+	t.Cleanup(func() { drop(table) })
+	_, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE %s (
+		id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+		amount DECIMAL(20,2) NOT NULL,
+		created_at DATETIME NOT NULL
+	) ENGINE=InnoDB`, "`"+table+"`"))
+	if err != nil {
+		t.Fatalf("建测试表失败: %v", err)
+	}
+	return table
+}
+
+func itTableCfg(table string) *TableCfg {
+	return &TableCfg{
+		Name:         table,
+		Mode:         ModeConditional,
+		ArchiveTable: table + "_archive",
+		Condition:    "id > 0",
+		BatchSize:    100,
+	}
+}
+
+// TestIntegrationPreflightGateSQL 验证门禁 SQL 在真实库上的端到端结果。
+func TestIntegrationPreflightGateSQL(t *testing.T) {
+	db, ctx := openTestDB(t)
+
+	// 场景一：干净表 + 归档表存在，预检不应出现硬否决。
+	t.Run("clean_table", func(t *testing.T) {
+		tbl := setupItTable(t, db, ctx, "clean")
+		arch := tbl + "_archive"
+		if _, err := db.ExecContext(ctx, fmt.Sprintf(
+			"CREATE TABLE `%s` LIKE `%s`", arch, tbl)); err != nil {
+			t.Fatalf("建归档表失败: %v", err)
+		}
+		t.Cleanup(func() { _, _ = db.ExecContext(ctx, "DROP TABLE IF EXISTS `"+arch+"`") })
+		cfg := &Config{Checkpoint: CheckpointCfg{Dir: t.TempDir()}}
+		result, required, err := RunPreflight(ctx, db, cfg, itTableCfg(tbl))
+		if err != nil {
+			t.Fatalf("预检执行失败: %v", err)
+		}
+		if result.HasFail() {
+			t.Fatalf("干净表不应有硬否决: %+v", result.Items)
+		}
+		if len(required) == 0 {
+			t.Fatal("人工确认项不应为空（至少有冻结写入、条件列、备份等）")
+		}
+		// 归档表已存在但无进度文件且有数据，应转人工确认来源。
+		if _, err := db.ExecContext(ctx, fmt.Sprintf("INSERT INTO `%s` (amount, created_at) VALUES (1.00, NOW())", arch)); err != nil {
+			t.Fatal(err)
+		}
+		result2, _, err := RunPreflight(ctx, db, cfg, itTableCfg(tbl))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var archiveSourceManual bool
+		for _, item := range result2.Items {
+			if item.ID == PreflightIDArchiveState && item.Status == PreflightManual {
+				archiveSourceManual = true
+			}
+		}
+		if !archiveSourceManual {
+			t.Fatalf("归档表有数据但无进度文件应转人工确认: %+v", result2.Items)
+		}
+	})
+
+	// 场景二：级联外键、DELETE 触发器、不含主键列的唯一索引 → 硬否决/人工确认。
+	t.Run("dangerous_schema", func(t *testing.T) {
+		tbl := setupItTable(t, db, ctx, "danger")
+		child := tbl + "_child"
+		if _, err := db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE %s (
+			id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+			parent_id BIGINT NOT NULL,
+			KEY idx_parent (parent_id),
+			CONSTRAINT fk_it_parent FOREIGN KEY (parent_id) REFERENCES %s(id) ON DELETE CASCADE
+		) ENGINE=InnoDB`, "`"+child+"`", "`"+tbl+"`")); err != nil {
+			t.Fatalf("建子表失败: %v", err)
+		}
+		t.Cleanup(func() { _, _ = db.ExecContext(ctx, "DROP TABLE IF EXISTS `"+child+"`") })
+		if _, err := db.ExecContext(ctx, fmt.Sprintf(
+			"CREATE TRIGGER `%s_trg` AFTER DELETE ON `%s` FOR EACH ROW SET @it_dummy = 1", tbl, tbl)); err != nil {
+			t.Fatalf("建触发器失败: %v", err)
+		}
+		t.Cleanup(func() { _, _ = db.ExecContext(ctx, "DROP TRIGGER IF EXISTS `"+tbl+"_trg`") })
+		if _, err := db.ExecContext(ctx, fmt.Sprintf(
+			"CREATE UNIQUE INDEX `uk_amount` ON `%s` (amount)", tbl)); err != nil {
+			t.Fatalf("建唯一索引失败: %v", err)
+		}
+		cfg := &Config{Checkpoint: CheckpointCfg{Dir: t.TempDir()}}
+		result, _, err := RunPreflight(ctx, db, cfg, itTableCfg(tbl))
+		if err != nil {
+			t.Fatalf("预检执行失败: %v", err)
+		}
+		if !result.HasFail() {
+			t.Fatalf("级联外键应触发硬否决: %+v", result.Items)
+		}
+		status := itemStatus(result, PreflightIDInboundFK)
+		if status != PreflightFail {
+			t.Fatalf("入向外键应为硬否决，实际 %s", status)
+		}
+		if s := itemStatus(result, PreflightIDDeleteTrig); s != PreflightManual {
+			t.Fatalf("DELETE 触发器应转人工确认，实际 %s", s)
+		}
+		if s := itemStatus(result, PreflightIDUniqueIdx); s != PreflightManual {
+			t.Fatalf("不含主键列的唯一索引应转人工确认，实际 %s", s)
+		}
+	})
+
+	// 场景三：长事务与权限探测必须真正执行，且无 PROCESS 时降级人工确认而不是假通过。
+	t.Run("long_trx_and_grants", func(t *testing.T) {
+		tbl := setupItTable(t, db, ctx, "trx")
+		if _, err := db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE `%s_archive` LIKE `%s`", tbl, tbl)); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = db.ExecContext(ctx, "DROP TABLE IF EXISTS `"+tbl+"_archive`") })
+		cfg := &Config{Checkpoint: CheckpointCfg{Dir: t.TempDir()}}
+		result, required, err := RunPreflight(ctx, db, cfg, itTableCfg(tbl))
+		if err != nil {
+			t.Fatal(err)
+		}
+		status := itemStatus(result, PreflightIDLongTrx)
+		grants, grantsErr := probeGrants(ctx, db)
+		if grantsErr != nil {
+			// 权限读不到：必须降级人工确认。
+			if status != PreflightManual {
+				t.Fatalf("权限读不到时长事务应转人工确认，实际 %s", status)
+			}
+		} else if !HasProcessPrivilege(grants) {
+			// 无 PROCESS：INNODB_TRX 只看得到本账号事务，必须降级人工确认。
+			if status != PreflightManual {
+				t.Fatalf("无 PROCESS 权限时长事务应转人工确认，实际 %s", status)
+			}
+		} else if status != PreflightPass && status != PreflightManual {
+			t.Fatalf("有权限时长事务结论异常: %s", status)
+		}
+		// 账号权限项永远转人工确认（最小权限由人核对）。
+		if itemStatus(result, PreflightIDGrants) != PreflightManual {
+			t.Fatal("账号权限应恒为人工确认项")
+		}
+		found := false
+		for _, item := range required {
+			if item.ID == ManualGrants.ID {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatal("人工确认清单应包含账号权限项")
+		}
+	})
+}
+
+// itemStatus 取某个核对项的状态；缺失返回空串。
+func itemStatus(r *PreflightResult, id string) PreflightStatus {
+	for _, item := range r.Items {
+		if item.ID == id {
+			return item.Status
+		}
+	}
+	return ""
+}

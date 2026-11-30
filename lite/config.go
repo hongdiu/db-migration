@@ -13,6 +13,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 )
@@ -243,12 +244,31 @@ func (c *Config) validate() error {
 	return nil
 }
 
+// maxMySQLIdentLen 是 MySQL 标识符（表名/列名）的长度上限，按字符计而非字节。
+const maxMySQLIdentLen = 64
+
+// checkIdentLen 在启动阶段拦截超长标识符，避免建表时才报错。
+func checkIdentLen(label, field, name string) error {
+	// 按字符数计。当前 identRe 只允许 ASCII，字节数与字符数相同；
+	// 仍用 RuneCountInString，避免将来放宽字符集后又变回按字节统计。
+	if n := utf8.RuneCountInString(name); n > maxMySQLIdentLen {
+		return fmt.Errorf("%s.%s 共 %d 字符，超过 MySQL 标识符 %d 字符上限；请缩短: %q", label, field, n, maxMySQLIdentLen, name)
+	}
+	return nil
+}
+
 func (t *TableCfg) validate(label string) error {
 	if !identRe.MatchString(t.Name) {
 		return fmt.Errorf("%s.name 不是合法标识符: %q", label, t.Name)
 	}
 	if !identRe.MatchString(t.ArchiveTable) {
 		return fmt.Errorf("%s.archive_table 不是合法标识符: %q", label, t.ArchiveTable)
+	}
+	if err := checkIdentLen(label, "name", t.Name); err != nil {
+		return err
+	}
+	if err := checkIdentLen(label, "archive_table", t.ArchiveTable); err != nil {
+		return err
 	}
 	if t.Name == t.ArchiveTable {
 		return fmt.Errorf("%s 源表和归档表不能同名: %s", label, t.Name)
@@ -268,11 +288,10 @@ func (t *TableCfg) validate(label string) error {
 		}
 		// 全表模式会建一张"表名__new_empty"的临时空表，MySQL 表名上限 64 字符。
 		// 等建表时再失败就晚了，配置校验阶段直接拦住并说清楚。
-		const maxMySQLTableLen = 64
 		const emptySuffix = "__new_empty"
-		if len(t.Name)+len(emptySuffix) > maxMySQLTableLen {
-			return fmt.Errorf("%s.name 加上临时表名后缀 %q 共 %d 字符，超过 MySQL 表名 64 字符上限；请缩短表名（最多 %d 字符）",
-				label, emptySuffix, len(t.Name)+len(emptySuffix), maxMySQLTableLen-len(emptySuffix))
+		if n := utf8.RuneCountInString(t.Name) + len(emptySuffix); n > maxMySQLIdentLen {
+			return fmt.Errorf("%s.name 加上临时表名后缀 %q 共 %d 字符，超过 MySQL 表名 %d 字符上限；请缩短表名（最多 %d 字符）",
+				label, emptySuffix, n, maxMySQLIdentLen, maxMySQLIdentLen-len(emptySuffix))
 		}
 	case ModeConditional:
 		if strings.TrimSpace(t.Condition) == "" {

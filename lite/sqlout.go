@@ -28,6 +28,13 @@ type ReviewItemResult struct {
 	Detail  string // 判定说明
 }
 
+// fileStamp 生成文件名用的时间戳：年月日_时分秒_三位毫秒。
+// 注意 Go 的格式化里 "_000" 是字面量文本，不是毫秒占位符（毫秒须写成 ".000"），
+// 早期的文件名因此恒为 "_000"、同秒内互相覆盖。这里显式取毫秒拼接，避免再踩这个坑。
+func fileStamp(t time.Time) string {
+	return fmt.Sprintf("%s_%03d", t.Format("20060102_150405"), t.Nanosecond()/int(time.Millisecond))
+}
+
 // sampleSeedNote 生成抽样种子说明行；未开启抽样时不输出。
 // 记录种子是为了能用 -seed 复现本次抽中的行。
 func sampleSeedNote(sampleRounds [][]int64, seed int64) string {
@@ -197,15 +204,15 @@ func buildFieldReview(f ReviewField, sourceTable, archiveTable, srcWhere, archiv
 
 // OutputReviewSQL 把复查 SQL 同时写入文件并打印到控制台，两处内容完全一致。
 // 文件名时间戳精确到毫秒：verify 与 purge 失败输出、多张表连续输出
-// 若落在同一秒内，秒级时间戳会互相覆盖。
-func OutputReviewSQL(outputDir, sourceTable string, sqlText string) (string, error) {
-	return outputSQL(outputDir, fmt.Sprintf("review_%s_%s.sql", sourceTable, time.Now().Format("20060102_150405_000")), sqlText)
+// 若落在同一秒内，秒级时间戳会互相覆盖。at 由调用方传入，便于测试精确断言。
+func OutputReviewSQL(outputDir, sourceTable string, sqlText string, at time.Time) (string, error) {
+	return outputSQL(outputDir, fmt.Sprintf("review_%s_%s.sql", safeFileComponent(sourceTable), fileStamp(at)), sqlText)
 }
 
 // OutputSampleSQL 输出独立抽样动作的复查 SQL，文件名带种子，
 // 时间戳精确到毫秒，同一秒内反复执行也不会互相覆盖。
-func OutputSampleSQL(outputDir, sourceTable string, seed int64, sqlText string) (string, error) {
-	return outputSQL(outputDir, fmt.Sprintf("sample_%s_seed%d_%s.sql", sourceTable, seed, time.Now().Format("20060102_150405_000")), sqlText)
+func OutputSampleSQL(outputDir, sourceTable string, seed int64, sqlText string, at time.Time) (string, error) {
+	return outputSQL(outputDir, fmt.Sprintf("sample_%s_seed%d_%s.sql", safeFileComponent(sourceTable), seed, fileStamp(at)), sqlText)
 }
 
 // outputSQL 写文件并原样打印到控制台，两处内容完全一致。

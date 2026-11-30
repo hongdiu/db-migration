@@ -208,8 +208,8 @@ func DoSample(ctx context.Context, db *sql.DB, cfg *Config, t *TableCfg, seed in
 	if err != nil {
 		return err
 	}
-	if cp != nil && cp.Stage == "purged" {
-		fmt.Printf("表 %s 已标记为删除完成，源表已无数据可抽样，跳过。\n", t.Name)
+	if ShouldSkipWhenPurged(cp, ConfigFingerprint(*t)) {
+		fmt.Printf("表 %s 的删除已按当前配置完成（进度指纹一致），无需再抽样；如需重做请删除进度文件。\n", t.Name)
 		return nil
 	}
 	startKey := int64(0)
@@ -264,7 +264,7 @@ func DoSample(ctx context.Context, db *sql.DB, cfg *Config, t *TableCfg, seed in
 	}
 
 	sqlText := BuildSampleReviewSQLWithArchiveCondition(t.Name, t.ArchiveTable, t.Condition, archiveCond, keyCol, ResultsToReviewItems(results), sampled, seed, tols)
-	if _, err := OutputSampleSQL(cfg.Output.Dir, t.Name, seed, sqlText); err != nil {
+	if _, err := OutputSampleSQL(cfg.Output.Dir, t.Name, seed, sqlText, time.Now()); err != nil {
 		return err
 	}
 	if !AllPassed(results) {
@@ -293,16 +293,16 @@ func formatSampleDiffs(diffs []RowDiff) string {
 // 一句笼统的"全部通过"会让人误以为数值列也核对过了。
 func verifyConclusion(table string, checkedItems, numericFields int, sampleEnabled bool) string {
 	if numericFields == 0 && !sampleEnabled {
-		return fmt.Sprintf("表 %s 校验通过（%d 项），但未配置 verify.numeric_fields 且抽样已关闭：数值列未做任何比对，"+
-			"行级错位也未做逐字段抽查，这个结论既不代表金额类数据已被核对，也不代表做过抽样。", table, checkedItems)
+		return fmt.Sprintf("表 %s 校验通过（%d 项），但未配置 verify.numeric_fields 且抽样已关闭（verify.sample_rounds 或 sample_size 为 0）："+
+			"数值列未做任何比对，行级错位（如两行数据互换）也未做逐字段抽查；这个结论既不代表金额类数据已被核对，也不代表做过抽样。", table, checkedItems)
 	}
 	if numericFields == 0 {
 		return fmt.Sprintf("表 %s 校验通过（%d 项），但未配置 verify.numeric_fields：数值列未做任何比对，"+
 			"这个结论不代表金额类数据已被核对。", table, checkedItems)
 	}
 	if !sampleEnabled {
-		return fmt.Sprintf("表 %s 校验通过（%d 项），但抽样已关闭：未做逐字段抽查，行级错位可能漏检，"+
-			"这个结论不代表做过抽样。", table, checkedItems)
+		return fmt.Sprintf("表 %s 校验通过（%d 项），但抽样已关闭（verify.sample_rounds 或 sample_size 为 0）："+
+			"未做逐字段抽查，行级错位（如两行数据互换）可能漏检；这个结论不代表做过抽样。", table, checkedItems)
 	}
 	return fmt.Sprintf("表 %s 校验全部通过（%d 项）。", table, checkedItems)
 }
@@ -316,15 +316,14 @@ func DoVerify(ctx context.Context, db *sql.DB, cfg *Config, t *TableCfg, seed in
 	results := outcome.Results
 	sqlText := BuildReviewSQLWithArchiveCondition(t.Name, t.ArchiveTable, t.Condition, outcome.ArchiveCondition, outcome.KeyCol, outcome.Fields,
 		ResultsToReviewItems(results), outcome.SampleRounds, outcome.Seed, t.Verify.Tolerances())
-	if _, err := OutputReviewSQL(cfg.Output.Dir, t.Name, sqlText); err != nil {
+	if _, err := OutputReviewSQL(cfg.Output.Dir, t.Name, sqlText, time.Now()); err != nil {
 		return err
 	}
 	if !AllPassed(results) {
 		return fmt.Errorf("校验未通过，请在上面的复查 SQL 中对照工具判定为[不通过]的项目排查；源表未做任何改动")
 	}
-	if !t.Verify.SampleEnabled() {
-		fmt.Println(SamplingDisabledNotice(t.Name, "verify"))
-	}
+	// 抽样关闭的提示只由 verifyConclusion 输出一次：这里另打一遍 SamplingDisabledNotice
+	// 会让同一份结论里出现两段意思相同的话。SamplingDisabledNotice 保留给 purge 使用。
 	fmt.Println(verifyConclusion(t.Name, len(results), len(outcome.Fields), t.Verify.SampleEnabled()))
 	return nil
 }
@@ -421,8 +420,8 @@ func RunPurge(ctx context.Context, db *sql.DB, cfg *Config, t *TableCfg, seed in
 		return err
 	}
 	// 已完成的表先返回：否则抽样被关掉时，重跑一张早就删完的表会先撞上抽样门禁并报错。
-	if cp != nil && cp.Stage == "purged" && cp.Fingerprint == fingerprint {
-		fmt.Printf("表 %s 已标记为删除完成，跳过；如需重做请删除进度文件。\n", t.Name)
+	if ShouldSkipWhenPurged(cp, fingerprint) {
+		fmt.Printf("表 %s 的删除已按当前配置完成（进度指纹一致），跳过；如需重做请删除进度文件。\n", t.Name)
 		return nil
 	}
 	// 生产预检门禁：对照《生产执行检查清单》的一票否决条目，代码能核对的自动查库判定，
@@ -483,7 +482,7 @@ func RunPurge(ctx context.Context, db *sql.DB, cfg *Config, t *TableCfg, seed in
 	results := outcome.Results
 	if !AllPassed(results) {
 		sqlText := buildPurgeFailureReviewSQL(t, outcome)
-		_, _ = OutputReviewSQL(cfg.Output.Dir, t.Name, sqlText)
+		_, _ = OutputReviewSQL(cfg.Output.Dir, t.Name, sqlText, time.Now())
 		return fmt.Errorf("删除前校验未通过，已停止；源表未做任何改动，请按复查 SQL 排查")
 	}
 
