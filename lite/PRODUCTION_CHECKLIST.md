@@ -17,7 +17,7 @@ cd d:\golang\workspace\src\db-migration
 git status --short
 git log --oneline -3
 ```
-**通过**：工作区干净，部署用的 commit 明确（当前仍有 6 个文件在暂存区未提交，先提交再构建）。
+**通过**：工作区干净，部署用的 commit 明确。
 **不通过**：有未提交改动 → 先提交并打 tag，否则【停止】。
 
 - [ ] **0.2 构建与自检**

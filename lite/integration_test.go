@@ -11,6 +11,7 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -275,5 +276,66 @@ func TestIntegrationDeep(t *testing.T) {
 	// 主键 2 字段不同、主键 3 源表独有、主键 4 归档独有，共 3 处差异。
 	if len(out.Diffs) != 3 {
 		t.Fatalf("应抓到 3 处差异，实际 %d: %+v", len(out.Diffs), out.Diffs)
+	}
+}
+
+// TestIntegrationDoDeepDegradedPool 在真实库上验证降级分支端到端成立：
+// 连接池 3 条、配置并发 4 时，DoDeep 必须收敛为 1 个 worker 并写进报告。
+// 若以后有人把 worker 数改回配置值，两个 worker 各持两条连接会互等，
+// 本测试会卡到上下文超时而失败——这正是补这条集成测试的目的。
+func TestIntegrationDoDeepDegradedPool(t *testing.T) {
+	db, ctx := openTestDB(t)
+
+	tbl := setupItTable(t, db, ctx, "deeppool")
+	arch := tbl + "_archive"
+	if _, err := db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE `%s` LIKE `%s`", arch, tbl)); err != nil {
+		t.Fatalf("建归档表失败: %v", err)
+	}
+	t.Cleanup(func() { _, _ = db.ExecContext(ctx, "DROP TABLE IF EXISTS `"+arch+"`") })
+
+	// 两侧数据一致，DoDeep 应正常完成并写出报告。
+	rows := "(1,10.00,'2024-01-01'),(2,20.00,'2024-01-01'),(3,30.00,'2024-01-01')"
+	if _, err := db.ExecContext(ctx, fmt.Sprintf("INSERT INTO `%s` (id,amount,created_at) VALUES %s", tbl, rows)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, fmt.Sprintf("INSERT INTO `%s` (id,amount,created_at) VALUES %s", arch, rows)); err != nil {
+		t.Fatal(err)
+	}
+
+	parallel := 4
+	outputDir := t.TempDir()
+	cfg := &Config{
+		Database:   DBConfig{MaxOpenConns: 3},
+		Output:     OutputConfig{Dir: outputDir},
+		Checkpoint: CheckpointCfg{Dir: t.TempDir()},
+		Tuning:     VerifyTuning{DeepParallel: &parallel},
+	}
+	tcfg := itTableCfg(tbl)
+	tcfg.Verify.BlockSize = 10
+	tcfg.Verify.BlockCountMax = 100
+	if err := DoDeep(ctx, db, cfg, tcfg); err != nil {
+		t.Fatalf("小池降级后 DoDeep 应正常完成: %v", err)
+	}
+
+	entries, err := os.ReadDir(outputDir)
+	if err != nil {
+		t.Fatalf("读取报告目录失败: %v", err)
+	}
+	var report string
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "deep_") && strings.HasSuffix(e.Name(), ".txt") {
+			data, err := os.ReadFile(filepath.Join(outputDir, e.Name()))
+			if err != nil {
+				t.Fatalf("读取报告失败: %v", err)
+			}
+			report = string(data)
+			break
+		}
+	}
+	if report == "" {
+		t.Fatal("应生成全量取证报告")
+	}
+	if !strings.Contains(report, "取证并发: 1") {
+		t.Fatalf("池 3 条、配置并发 4 应收敛为 1 个 worker 并写入报告，实际: %s", report)
 	}
 }

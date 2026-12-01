@@ -157,6 +157,50 @@ func TestMergeCompareRowsCappedUnderLimit(t *testing.T) {
 	}
 }
 
+// TestAppendCappedDiffsCoversBoundaries 覆盖 RunDeep 汇总层的全局上限边界：
+// 两块各 5000 恰好上限不应误标、超上限必须截断、块内截断标记要向上传递、
+// 明细已满后还有新差异必须标注（此前这个分支会漏标）。
+func TestAppendCappedDiffsCoversBoundaries(t *testing.T) {
+	makeDiffs := func(n int64) []DeepDiff {
+		diffs := make([]DeepDiff, n)
+		for i := range diffs {
+			diffs[i] = DeepDiff{Key: int64(i + 1), Kind: "源表独有"}
+		}
+		return diffs
+	}
+	t.Run("两块累计恰好上限不误标", func(t *testing.T) {
+		out := &DeepOutcome{}
+		appendCappedDiffs(out, makeDiffs(DeepDiffMax/2), false)
+		appendCappedDiffs(out, makeDiffs(DeepDiffMax/2), false)
+		if len(out.Diffs) != DeepDiffMax || out.Truncated {
+			t.Fatalf("恰好 %d 条且无更多不应标记截断，实际 %d 条 truncated=%v", DeepDiffMax, len(out.Diffs), out.Truncated)
+		}
+	})
+	t.Run("超上限截断", func(t *testing.T) {
+		out := &DeepOutcome{}
+		appendCappedDiffs(out, makeDiffs(DeepDiffMax-1), false)
+		appendCappedDiffs(out, makeDiffs(5), false)
+		if len(out.Diffs) != DeepDiffMax || !out.Truncated {
+			t.Fatalf("超出上限应截断并标记，实际 %d 条 truncated=%v", len(out.Diffs), out.Truncated)
+		}
+	})
+	t.Run("块内截断标记传递", func(t *testing.T) {
+		out := &DeepOutcome{}
+		appendCappedDiffs(out, makeDiffs(1), true)
+		if len(out.Diffs) != 1 || !out.Truncated {
+			t.Fatalf("块内截断应向上传播，实际 %d 条 truncated=%v", len(out.Diffs), out.Truncated)
+		}
+	})
+	t.Run("明细已满后还有差异必须标注", func(t *testing.T) {
+		out := &DeepOutcome{}
+		appendCappedDiffs(out, makeDiffs(DeepDiffMax), false)
+		appendCappedDiffs(out, makeDiffs(1), false)
+		if len(out.Diffs) != DeepDiffMax || !out.Truncated {
+			t.Fatalf("满额后丢弃新差异必须标注，实际 %d 条 truncated=%v", len(out.Diffs), out.Truncated)
+		}
+	})
+}
+
 func TestFormatDeepReportMarksTruncation(t *testing.T) {
 	out := &DeepOutcome{Blocks: 3, Diffs: []DeepDiff{{Key: 1, Kind: "源表独有"}}, Truncated: true}
 	report := FormatDeepReport("orders", "orders_arc", out)

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -228,8 +229,8 @@ func TestWriteConfirmTemplateIdempotent(t *testing.T) {
 		t.Fatalf("读取模板失败: %v", err)
 	}
 	content := string(data)
-	if strings.Contains(content, "\"confirmed_at\": \"\"") {
-		t.Fatal("模板应预填 confirmed_at 格式示例，不应留空")
+	if !strings.Contains(content, "\"confirmed_at\": \""+ConfirmTimePlaceholder+"\"") {
+		t.Fatalf("模板应预填不可直接通过的 confirmed_at 占位文本 %q，实际: %s", ConfirmTimePlaceholder, content)
 	}
 	for _, item := range required {
 		if !strings.Contains(content, "\""+item.ID+"\": false") {
@@ -273,6 +274,44 @@ func TestWriteConfirmTemplateIdempotent(t *testing.T) {
 	data3, _ := os.ReadFile(path)
 	if !strings.Contains(string(data3), "\"fingerprint\": \"fp456\"") {
 		t.Fatalf("新模板应绑定新指纹，实际: %s", string(data3))
+	}
+}
+
+// TestConfirmPlaceholderCannotPassGate 模拟最省事的签字方式：勾选全部项、填确认人，
+// 但把模板里预填的确认时间原样留着。审计要求这种文件必须被门禁拒绝。
+func TestConfirmPlaceholderCannotPassGate(t *testing.T) {
+	dir := t.TempDir()
+	fingerprint := "fp123"
+	required := []ManualItem{ManualFreezeWrites, ManualCapacity}
+	path, err := WriteConfirmTemplate(dir, "orders", fingerprint, required)
+	if err != nil {
+		t.Fatalf("生成模板失败: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("读取模板失败: %v", err)
+	}
+	var conf ManualConfirmation
+	if err := json.Unmarshal(data, &conf); err != nil {
+		t.Fatalf("解析模板失败: %v", err)
+	}
+	if conf.ConfirmedAt != ConfirmTimePlaceholder {
+		t.Fatalf("模板 confirmed_at 应为占位文本 %q，实际 %q", ConfirmTimePlaceholder, conf.ConfirmedAt)
+	}
+	// 人工只勾选确认项并填确认人，确认时间保持模板占位值。
+	conf.ConfirmedBy = "李四"
+	for i := range required {
+		conf.Items[required[i].ID] = true
+	}
+	if err := JudgeManualConfirmation(&conf, fingerprint, required); err == nil || !strings.Contains(err.Error(), "confirmed_at") {
+		t.Fatalf("占位确认时间不得放行，实际 %v", err)
+	}
+	// 改成实际签核时间后应放行（两种格式都支持）。
+	for _, at := range []string{"2026-11-30 10:00:00", "2026-11-30T10:00:00+08:00"} {
+		conf.ConfirmedAt = at
+		if err := JudgeManualConfirmation(&conf, fingerprint, required); err != nil {
+			t.Fatalf("填写实际签核时间 %q 后应放行，实际 %v", at, err)
+		}
 	}
 }
 

@@ -785,7 +785,7 @@ func BuildPreflightReport(r *PreflightResult, required []ManualItem, confirmPath
 	}
 	if manual > 0 {
 		sb.WriteString("\n## 需人工确认的项\n\n")
-		sb.WriteString("逐项核实后，把确认文件里对应项改为 true，并填写 confirmed_by（确认人）；confirmed_at 已预填格式示例，请改成实际签核时间：\n")
+		sb.WriteString("逐项核实后，把确认文件里对应项改为 true，并填写 confirmed_by（确认人）与 confirmed_at（实际签核时间，例如 2026-11-30 10:00:00）：\n")
 		sb.WriteString(confirmPath + "\n\n")
 		for _, item := range required {
 			sb.WriteString(fmt.Sprintf("### %s：%s\n%s\n\n", item.ID, item.Title, item.How))
@@ -893,6 +893,11 @@ func JudgeManualConfirmation(conf *ManualConfirmation, fingerprint string, requi
 // 清单里的确认项是固定集合（十余项），超限说明文件被异常写入，拒绝继续合并以免失控。
 const maxConfirmItems = 200
 
+// ConfirmTimePlaceholder 是确认文件模板里 confirmed_at 的占位文本。
+// 故意不是合法时间格式：人工若只勾选确认项、填了确认人却漏填签核时间，
+// 门禁会明确拒绝，避免把"模板生成时间"误当作"实际签核时间"通过审计。
+const ConfirmTimePlaceholder = "请填写实际签核时间"
+
 // WriteConfirmTemplate 生成（或更新）确认文件。
 //   - 指纹一致且文件已存在：**合并**本次预检新增的确认项，保留人工已填写的
 //     确认值、确认人与时间。不合并的话，preflight 之后数据库状态变化（如 purge 时
@@ -927,9 +932,9 @@ func WriteConfirmTemplate(dir, table, fingerprint string, required []ManualItem)
 	conf := ManualConfirmation{
 		Table:       table,
 		Fingerprint: fingerprint,
-		// 预填当前时间作为格式示例；人工须改成实际签核时间。
-		// 放行仍要求 confirmed_by 与逐项 true，示例值本身不会构成签核。
-		ConfirmedAt: time.Now().Format("2006-01-02 15:04:05"),
+		// 预填不可直接通过的占位文本，而不是模板生成时间。
+		// 人工必须显式填写实际签核时间，否则格式校验会拒绝放行。
+		ConfirmedAt: ConfirmTimePlaceholder,
 		Items:       make(map[string]bool, len(required)),
 		Guide:       make(map[string]string, len(required)),
 	}
@@ -1050,7 +1055,7 @@ func RunPreflightAction(ctx context.Context, db *sql.DB, cfg *Config, t *TableCf
 	}
 	fmt.Printf("生产预检报告已保存到: %s\n", reportPath)
 	if len(required) > 0 {
-		fmt.Printf("表 %s 需人工确认 %d 项，确认文件: %s\n（逐项核实后把对应项改为 true 并填写 confirmed_by；confirmed_at 已预填示例，请改成实际签核时间，然后执行 purge）\n",
+		fmt.Printf("表 %s 需人工确认 %d 项，确认文件: %s\n（逐项核实后把对应项改为 true，并填写 confirmed_by 与 confirmed_at（实际签核时间，例如 2026-11-30 10:00:00），然后执行 purge）\n",
 			t.Name, len(required), confirmWritten)
 	} else {
 		fmt.Printf("表 %s 预检全部通过，无需人工确认。\n", t.Name)

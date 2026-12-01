@@ -205,6 +205,7 @@ func (c *sqlRowCursor) Close() error { return c.rows.Close() }
 type DeepOutcome struct {
 	Diffs     []DeepDiff
 	Blocks    int
+	Workers   int  // 实际启动的并发 worker 数（连接池收敛后的值），写进报告便于核对
 	Truncated bool // 差异明细达到上限被截断；"是否有差异"的结论不受影响
 }
 
@@ -233,6 +234,30 @@ func RunDeepBlock(ctx context.Context, db *sql.DB, t *TableCfg, keyCol string, c
 	srcCursor := &sqlRowCursor{rows: srcRows, columns: append([]string{keyCol}, columns...)}
 	arcCursor := &sqlRowCursor{rows: arcRows, columns: append([]string{keyCol}, columns...)}
 	return MergeCompareRowsCapped(srcCursor, arcCursor, columns, kinds, t.Verify.Tolerances(), DeepDiffMax)
+}
+
+// appendCappedDiffs 把单块比对结果并入汇总，明细总量不超过 DeepDiffMax。
+// 截断有两个独立来源：单块归并触及上限（blockTruncated）、全局明细已满仍有新差异。
+// 抽成纯函数是为了让"恰好上限"这类边界能被逐条测试，而不是埋在并发 worker 里。
+func appendCappedDiffs(out *DeepOutcome, diffs []DeepDiff, blockTruncated bool) {
+	if blockTruncated {
+		out.Truncated = true
+	}
+	if len(diffs) == 0 {
+		return
+	}
+	remaining := DeepDiffMax - len(out.Diffs)
+	if remaining <= 0 {
+		// 明细已满却还有新差异未写入，必须标注，否则报告会让人以为差异已列全。
+		out.Truncated = true
+		return
+	}
+	if len(diffs) > remaining {
+		out.Diffs = append(out.Diffs, diffs[:remaining]...)
+		out.Truncated = true
+		return
+	}
+	out.Diffs = append(out.Diffs, diffs...)
 }
 
 // RunDeep 执行全量取证：按分块并行比对，汇总差异。
@@ -273,6 +298,7 @@ func RunDeep(ctx context.Context, db *sql.DB, t *TableCfg, startKey, parallel in
 	var firstErr error
 	doneBlocks := 0
 	workers := int(parallel)
+	out.Workers = workers
 
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
@@ -284,21 +310,8 @@ func RunDeep(ctx context.Context, db *sql.DB, t *TableCfg, startKey, parallel in
 				if err != nil && firstErr == nil {
 					firstErr = err
 				}
-				if len(diffs) > 0 {
-					// 单块上限之外还要卡全局上限：100 块各带上限条明细仍会吃满内存。
-					remaining := DeepDiffMax - len(out.Diffs)
-					if remaining > 0 {
-						if len(diffs) > remaining {
-							out.Diffs = append(out.Diffs, diffs[:remaining]...)
-							out.Truncated = true
-						} else {
-							out.Diffs = append(out.Diffs, diffs...)
-						}
-					}
-				}
-				if blockTruncated {
-					out.Truncated = true
-				}
+				// 单块上限之外还要卡全局上限：100 块各带上限条明细仍会吃满内存。
+				appendCappedDiffs(out, diffs, blockTruncated)
 				doneBlocks++
 				if pct := ProgressPercent(int64(doneBlocks), int64(len(blocks))); pct != lastPercent || doneBlocks == len(blocks) {
 					fmt.Print("\r" + BuildDeepProgressLine(doneBlocks, len(blocks), time.Since(started)))
@@ -337,7 +350,7 @@ func FormatDeepReport(table, archive string, out *DeepOutcome) string {
 	sb.WriteString("全量取证差异报告\n")
 	sb.WriteString(fmt.Sprintf("生成时间: %s\n", time.Now().Format("2006-01-02 15:04:05")))
 	sb.WriteString(fmt.Sprintf("源表: %s    归档表: %s\n", table, archive))
-	sb.WriteString(fmt.Sprintf("比对分块: %d    差异总数: %d\n", out.Blocks, len(out.Diffs)))
+	sb.WriteString(fmt.Sprintf("比对分块: %d    差异总数: %d    取证并发: %d\n", out.Blocks, len(out.Diffs), out.Workers))
 	if out.Truncated {
 		sb.WriteString(fmt.Sprintf("注意：差异明细已达上限 %d 条并截断，实际差异可能更多；请修正归档表配置后重跑。\n", DeepDiffMax))
 	}
@@ -350,6 +363,26 @@ func FormatDeepReport(table, archive string, out *DeepOutcome) string {
 		}
 	}
 	return sb.String()
+}
+
+// resolveDeepWorkers 决定全量取证实际使用的 worker 数，并返回需要打印的降级提示。
+// 纯函数：不碰数据库、不做输出，便于把"池子过小报错 / 并发降级提示 / 实际 worker 数"
+// 三条分支逐条测到，避免 DoDeep 里的判断在后续改动中被无声回退。
+func resolveDeepWorkers(cfg *Config) (workers int, notice string, err error) {
+	maxOpen := cfg.Database.MaxOpenConns
+	if maxOpen < 2 {
+		return 0, "", fmt.Errorf("database.max_open_conns 当前为 %d；全量取证至少需要 2 条连接（每个 worker 同时持有源表与归档表两条连接），请调大连接池后重试", maxOpen)
+	}
+	configured := cfg.Tuning.Parallel()
+	workers = cfg.Tuning.EffectiveParallel(maxOpen)
+	if workers < 1 {
+		workers = 1
+	}
+	if workers != configured {
+		notice = fmt.Sprintf("提示: 连接池 %d 条，全量取证并发由 %d 降为 %d（每个 worker 需 2 条连接）；如需更高并发请调大 database.max_open_conns。\n",
+			maxOpen, configured, workers)
+	}
+	return workers, notice, nil
 }
 
 // DoDeep 执行第三档全量取证动作：探测主键、算起点、按块并行比对、出差异报告。
@@ -372,16 +405,12 @@ func DoDeep(ctx context.Context, db *sql.DB, cfg *Config, t *TableCfg) error {
 	if startKey > 0 {
 		fmt.Printf("表 %s 已有删除进度，全量取证只对主键大于 %d 的部分比对。\n", t.Name, startKey)
 	}
-	if cfg.Database.MaxOpenConns < 2 {
-		return fmt.Errorf("database.max_open_conns 当前为 %d；全量取证至少需要 2 条连接（每个 worker 同时持有源表与归档表两条连接），请调大连接池后重试", cfg.Database.MaxOpenConns)
+	workers, notice, err := resolveDeepWorkers(cfg)
+	if err != nil {
+		return err
 	}
-	workers := cfg.Tuning.EffectiveParallel(cfg.Database.MaxOpenConns)
-	if workers < 1 {
-		workers = 1
-	}
-	if workers != cfg.Tuning.Parallel() {
-		fmt.Printf("提示: 连接池 %d 条，全量取证并发由 %d 降为 %d（每个 worker 需 2 条连接）；如需更高并发请调大 database.max_open_conns。\n",
-			cfg.Database.MaxOpenConns, cfg.Tuning.Parallel(), workers)
+	if notice != "" {
+		fmt.Print(notice)
 	}
 	out, err := RunDeep(ctx, db, t, startKey, int64(workers))
 	if err != nil {

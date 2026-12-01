@@ -60,6 +60,53 @@ func TestEffectiveParallel(t *testing.T) {
 	}
 }
 
+// TestResolveDeepWorkers 覆盖 DoDeep 里原本内联的三条分支：池子过小报错、
+// 并发降级时给出明确提示、以及最终真正传给 RunDeep 的 worker 数。
+func TestResolveDeepWorkers(t *testing.T) {
+	cases := []struct {
+		name       string
+		maxOpen    int
+		parallel   *int
+		wantWork   int
+		wantNotice string
+		wantErr    bool
+	}{
+		{"池子为1报错", 1, nil, 0, "", true},
+		{"池子为0报错", 0, nil, 0, "", true},
+		{"默认池不降级", 10, nil, DeepParallelDefault, "", false},
+		{"池5默认并发降为2", 5, nil, 2, "由 4 降为 2", false},
+		{"池3默认并发降为1", 3, nil, 1, "由 4 降为 1", false},
+		{"池2默认并发降为1", 2, nil, 1, "由 4 降为 1", false},
+		{"显式16池10降为5", 10, intPtr(16), 5, "由 16 降为 5", false},
+		{"并发在池内不降级", 8, intPtr(4), 4, "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{Database: DBConfig{MaxOpenConns: tc.maxOpen}, Tuning: VerifyTuning{DeepParallel: tc.parallel}}
+			workers, notice, err := resolveDeepWorkers(cfg)
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "max_open_conns") {
+					t.Fatalf("池子 %d 应报连接池错误，实际 %v", tc.maxOpen, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("不应报错，实际 %v", err)
+			}
+			if workers != tc.wantWork {
+				t.Fatalf("实际 worker 数 %d，期望 %d", workers, tc.wantWork)
+			}
+			if tc.wantNotice == "" {
+				if notice != "" {
+					t.Fatalf("不应有降级提示，实际 %q", notice)
+				}
+			} else if !strings.Contains(notice, tc.wantNotice) {
+				t.Fatalf("降级提示应包含 %q，实际 %q", tc.wantNotice, notice)
+			}
+		})
+	}
+}
+
 func TestSmallConnectionPoolDoesNotBlockConfigLoad(t *testing.T) {
 	content := "database:\n  dsn: x\n  max_open_conns: 5\ntables:\n  - name: a\n    mode: full_table\n    archive_table: ah\n"
 	if _, err := LoadConfig(writeTempConfig(t, content)); err != nil {
