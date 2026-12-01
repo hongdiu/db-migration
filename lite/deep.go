@@ -73,19 +73,42 @@ func nextRow(c RowCursor) (KeyedRow, bool, error) {
 	return r, ok, nil
 }
 
-// MergeCompareRows 归并比对两条按主键升序的游标。
+// DeepDiffMax 是单次全量取证保留的差异明细上限，写死不进配置（避免让表配置指纹随它变动）。
+// 归档表配错（例如把整库另一张大表配成归档表）时差异可能达到数百万条，无界追加会把内存吃满。
+// 截断只限制明细条数；"是否存在差异"的结论由第一条差异即可确定，不受影响。
+const DeepDiffMax = 10000
+
+// MergeCompareRows 归并比对两条按主键升序的游标，差异明细最多保留 DeepDiffMax 条。
 // 两侧主键相同则逐字段比（复用抽样口径 CompareSampledRow）；
 // 一侧多出的主键报整行缺失；另一侧耗尽后剩余行全部报缺失。
 func MergeCompareRows(src, dst RowCursor, columns []string, kinds map[string]NumericKind, tols Tolerances) ([]DeepDiff, error) {
+	diffs, _, err := MergeCompareRowsCapped(src, dst, columns, kinds, tols, DeepDiffMax)
+	return diffs, err
+}
+
+// MergeCompareRowsCapped 是带差异明细上限的归并比对。
+// truncated 为 true 表示差异触及上限，后续差异不再写入明细；两侧游标仍会完整走完。
+func MergeCompareRowsCapped(src, dst RowCursor, columns []string, kinds map[string]NumericKind, tols Tolerances, maxDiffs int) ([]DeepDiff, bool, error) {
+	if maxDiffs <= 0 {
+		maxDiffs = DeepDiffMax
+	}
 	var diffs []DeepDiff
+	truncated := false
+	addDiff := func(d DeepDiff) {
+		if len(diffs) >= maxDiffs {
+			truncated = true
+			return
+		}
+		diffs = append(diffs, d)
+	}
 
 	sRow, sOK, err := nextRow(src)
 	if err != nil {
-		return nil, fmt.Errorf("读取源表行失败: %w", err)
+		return nil, false, fmt.Errorf("读取源表行失败: %w", err)
 	}
 	dRow, dOK, err := nextRow(dst)
 	if err != nil {
-		return nil, fmt.Errorf("读取归档表行失败: %w", err)
+		return nil, false, fmt.Errorf("读取归档表行失败: %w", err)
 	}
 
 	for sOK && dOK {
@@ -93,49 +116,49 @@ func MergeCompareRows(src, dst RowCursor, columns []string, kinds map[string]Num
 		case sRow.Key == dRow.Key:
 			rowDiffs := CompareSampledRow(sRow.Key, columns, kinds, sRow.Cols, dRow.Cols, tols)
 			for _, d := range rowDiffs {
-				diffs = append(diffs, deepDiffFromRowDiff(d))
+				addDiff(deepDiffFromRowDiff(d))
 			}
 			sRow, sOK, err = nextRow(src)
 			if err != nil {
-				return nil, fmt.Errorf("读取源表行失败: %w", err)
+				return nil, false, fmt.Errorf("读取源表行失败: %w", err)
 			}
 			dRow, dOK, err = nextRow(dst)
 			if err != nil {
-				return nil, fmt.Errorf("读取归档表行失败: %w", err)
+				return nil, false, fmt.Errorf("读取归档表行失败: %w", err)
 			}
 		case sRow.Key < dRow.Key:
 			// 源表游标的主键更小，说明这条只在源表有、归档表没有（搬运遗漏）。
-			diffs = append(diffs, DeepDiff{Key: sRow.Key, Kind: "源表独有", Reason: "主键在归档表中不存在（搬运遗漏）"})
+			addDiff(DeepDiff{Key: sRow.Key, Kind: "源表独有", Reason: "主键在归档表中不存在（搬运遗漏）"})
 			sRow, sOK, err = nextRow(src)
 			if err != nil {
-				return nil, fmt.Errorf("读取源表行失败: %w", err)
+				return nil, false, fmt.Errorf("读取源表行失败: %w", err)
 			}
 		default:
 			// 归档表游标的主键更小，说明这条只在归档表有、源表没有（可能已删除）。
-			diffs = append(diffs, DeepDiff{Key: dRow.Key, Kind: "归档独有", Reason: "主键在源表中不存在（可能已被删除）"})
+			addDiff(DeepDiff{Key: dRow.Key, Kind: "归档独有", Reason: "主键在源表中不存在（可能已被删除）"})
 			dRow, dOK, err = nextRow(dst)
 			if err != nil {
-				return nil, fmt.Errorf("读取归档表行失败: %w", err)
+				return nil, false, fmt.Errorf("读取归档表行失败: %w", err)
 			}
 		}
 	}
 	for sOK {
 		// 源表剩余行归档表都没有。
-		diffs = append(diffs, DeepDiff{Key: sRow.Key, Kind: "源表独有", Reason: "主键在归档表中不存在（搬运遗漏）"})
+		addDiff(DeepDiff{Key: sRow.Key, Kind: "源表独有", Reason: "主键在归档表中不存在（搬运遗漏）"})
 		sRow, sOK, err = nextRow(src)
 		if err != nil {
-			return nil, fmt.Errorf("读取源表行失败: %w", err)
+			return nil, false, fmt.Errorf("读取源表行失败: %w", err)
 		}
 	}
 	for dOK {
 		// 归档表剩余行源表都没有。
-		diffs = append(diffs, DeepDiff{Key: dRow.Key, Kind: "归档独有", Reason: "主键在源表中不存在（可能已被删除）"})
+		addDiff(DeepDiff{Key: dRow.Key, Kind: "归档独有", Reason: "主键在源表中不存在（可能已被删除）"})
 		dRow, dOK, err = nextRow(dst)
 		if err != nil {
-			return nil, fmt.Errorf("读取归档表行失败: %w", err)
+			return nil, false, fmt.Errorf("读取归档表行失败: %w", err)
 		}
 	}
-	return diffs, nil
+	return diffs, truncated, nil
 }
 
 // sqlRowCursor 把 database/sql 的查询结果包装成按主键升序的行游标。
@@ -180,12 +203,13 @@ func (c *sqlRowCursor) Close() error { return c.rows.Close() }
 
 // DeepOutcome 是全量取证的结果。
 type DeepOutcome struct {
-	Diffs  []DeepDiff
-	Blocks int
+	Diffs     []DeepDiff
+	Blocks    int
+	Truncated bool // 差异明细达到上限被截断；"是否有差异"的结论不受影响
 }
 
 // RunDeepBlock 比对单个分块：两侧各开一条有序游标，归并比对。
-func RunDeepBlock(ctx context.Context, db *sql.DB, t *TableCfg, keyCol string, columns []string, kinds map[string]NumericKind, block BlockRange, startKey int64) ([]DeepDiff, error) {
+func RunDeepBlock(ctx context.Context, db *sql.DB, t *TableCfg, keyCol string, columns []string, kinds map[string]NumericKind, block BlockRange, startKey int64) ([]DeepDiff, bool, error) {
 	colList := strings.Join(append([]string{qIdent(keyCol)}, columns...), ",")
 
 	srcWhere := gateKeyRangeSQL(keyCol, block, startKey)
@@ -195,20 +219,20 @@ func RunDeepBlock(ctx context.Context, db *sql.DB, t *TableCfg, keyCol string, c
 	srcSQL := fmt.Sprintf("SELECT %s FROM %s WHERE %s ORDER BY %s", colList, qIdent(t.Name), srcWhere, qIdent(keyCol))
 	srcRows, err := db.QueryContext(ctx, srcSQL)
 	if err != nil {
-		return nil, fmt.Errorf("读取源表分块失败: %w", err)
+		return nil, false, fmt.Errorf("读取源表分块失败: %w", err)
 	}
 	defer srcRows.Close()
 
 	arcSQL := fmt.Sprintf("SELECT %s FROM %s WHERE %s ORDER BY %s", colList, qIdent(t.ArchiveTable), gateKeyRangeSQL(keyCol, block, startKey), qIdent(keyCol))
 	arcRows, err := db.QueryContext(ctx, arcSQL)
 	if err != nil {
-		return nil, fmt.Errorf("读取归档表分块失败: %w", err)
+		return nil, false, fmt.Errorf("读取归档表分块失败: %w", err)
 	}
 	defer arcRows.Close()
 
 	srcCursor := &sqlRowCursor{rows: srcRows, columns: append([]string{keyCol}, columns...)}
 	arcCursor := &sqlRowCursor{rows: arcRows, columns: append([]string{keyCol}, columns...)}
-	return MergeCompareRows(srcCursor, arcCursor, columns, kinds, t.Verify.Tolerances())
+	return MergeCompareRowsCapped(srcCursor, arcCursor, columns, kinds, t.Verify.Tolerances(), DeepDiffMax)
 }
 
 // RunDeep 执行全量取证：按分块并行比对，汇总差异。
@@ -255,13 +279,25 @@ func RunDeep(ctx context.Context, db *sql.DB, t *TableCfg, startKey, parallel in
 		go func() {
 			defer wg.Done()
 			for block := range jobs {
-				diffs, err := RunDeepBlock(ctx, db, t, keyCol, unquoteColumns(columns), kinds, block, startKey)
+				diffs, blockTruncated, err := RunDeepBlock(ctx, db, t, keyCol, unquoteColumns(columns), kinds, block, startKey)
 				mu.Lock()
 				if err != nil && firstErr == nil {
 					firstErr = err
 				}
 				if len(diffs) > 0 {
-					out.Diffs = append(out.Diffs, diffs...)
+					// 单块上限之外还要卡全局上限：100 块各带上限条明细仍会吃满内存。
+					remaining := DeepDiffMax - len(out.Diffs)
+					if remaining > 0 {
+						if len(diffs) > remaining {
+							out.Diffs = append(out.Diffs, diffs[:remaining]...)
+							out.Truncated = true
+						} else {
+							out.Diffs = append(out.Diffs, diffs...)
+						}
+					}
+				}
+				if blockTruncated {
+					out.Truncated = true
 				}
 				doneBlocks++
 				if pct := ProgressPercent(int64(doneBlocks), int64(len(blocks))); pct != lastPercent || doneBlocks == len(blocks) {
@@ -301,7 +337,11 @@ func FormatDeepReport(table, archive string, out *DeepOutcome) string {
 	sb.WriteString("全量取证差异报告\n")
 	sb.WriteString(fmt.Sprintf("生成时间: %s\n", time.Now().Format("2006-01-02 15:04:05")))
 	sb.WriteString(fmt.Sprintf("源表: %s    归档表: %s\n", table, archive))
-	sb.WriteString(fmt.Sprintf("比对分块: %d    差异总数: %d\n\n", out.Blocks, len(out.Diffs)))
+	sb.WriteString(fmt.Sprintf("比对分块: %d    差异总数: %d\n", out.Blocks, len(out.Diffs)))
+	if out.Truncated {
+		sb.WriteString(fmt.Sprintf("注意：差异明细已达上限 %d 条并截断，实际差异可能更多；请修正归档表配置后重跑。\n", DeepDiffMax))
+	}
+	sb.WriteString("\n")
 	for _, d := range out.Diffs {
 		if d.Column == "" {
 			sb.WriteString(fmt.Sprintf("主键 %d：%s（%s）\n", d.Key, d.Kind, d.Reason))
@@ -332,7 +372,18 @@ func DoDeep(ctx context.Context, db *sql.DB, cfg *Config, t *TableCfg) error {
 	if startKey > 0 {
 		fmt.Printf("表 %s 已有删除进度，全量取证只对主键大于 %d 的部分比对。\n", t.Name, startKey)
 	}
-	out, err := RunDeep(ctx, db, t, startKey, int64(cfg.Tuning.Parallel()))
+	if cfg.Database.MaxOpenConns < 2 {
+		return fmt.Errorf("database.max_open_conns 当前为 %d；全量取证至少需要 2 条连接（每个 worker 同时持有源表与归档表两条连接），请调大连接池后重试", cfg.Database.MaxOpenConns)
+	}
+	workers := cfg.Tuning.EffectiveParallel(cfg.Database.MaxOpenConns)
+	if workers < 1 {
+		workers = 1
+	}
+	if workers != cfg.Tuning.Parallel() {
+		fmt.Printf("提示: 连接池 %d 条，全量取证并发由 %d 降为 %d（每个 worker 需 2 条连接）；如需更高并发请调大 database.max_open_conns。\n",
+			cfg.Database.MaxOpenConns, cfg.Tuning.Parallel(), workers)
+	}
+	out, err := RunDeep(ctx, db, t, startKey, int64(workers))
 	if err != nil {
 		return err
 	}
@@ -355,7 +406,7 @@ func OutputDeepReport(outputDir, table string, report string, at time.Time) (str
 	}
 	name := fmt.Sprintf("deep_%s_%s.txt", safeFileComponent(table), fileStamp(at))
 	path := filepath.Join(outputDir, name)
-	if err := os.WriteFile(path, []byte(report), 0644); err != nil {
+	if err := os.WriteFile(path, []byte(report), reportFileMode); err != nil {
 		return "", fmt.Errorf("写全量取证报告失败: %w", err)
 	}
 	return path, nil

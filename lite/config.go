@@ -24,6 +24,11 @@ const (
 	ModeConditional = "conditional"
 )
 
+// reportFileMode 是报告与复查 SQL 的文件权限：仅文件所有者可读写。
+// Linux/Unix 下由 Go 直接生效；Windows 下 Go 不保存 Unix 权限位，
+// 实际可见性取决于 output.dir 的 NTFS ACL，需运维用 icacls 单独收紧（见 README）。
+const reportFileMode os.FileMode = 0600
+
 // 标识符只允许字母、数字、下划线，且不能以数字开头。
 // 表名、列名会拼进 SQL，必须先过这一关。
 var identRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -65,6 +70,21 @@ func (v VerifyTuning) Parallel() int {
 		return DeepParallelDefault
 	}
 	return *v.DeepParallel
+}
+
+// EffectiveParallel 返回全量取证实际使用的并发 worker 数。
+// 每个 worker 需同时持有源表和归档表两条连接；连接池不够时自动收敛，
+// 避免只跑 migrate/verify/purge 的小连接池配置在启动阶段就被拦住。
+// 池子小于 2 时返回原值，由 deep 动作报错提示（一个 worker 也要两条连接）。
+func (v VerifyTuning) EffectiveParallel(maxOpenConns int) int {
+	p := v.Parallel()
+	if maxOpenConns < 2 {
+		return p
+	}
+	if p*2 > maxOpenConns {
+		return maxOpenConns / 2
+	}
+	return p
 }
 
 type OutputConfig struct {

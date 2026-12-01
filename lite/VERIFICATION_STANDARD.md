@@ -113,7 +113,7 @@ dbmigration-lite -config config.yaml -action purge -table <源表>   # 删除：
 两个落地细节：
 
 - **只读副本**：在 `database.verify_dsn` 配好只读副本连接串，`gate` / `deep` 和 `purge` 内置的闸门会自动走副本；不配则打印提示后走主库。这项是库级配置，不进表配置指纹。
-- **并发控制**：`deep` 的并发数在 `tuning.deep_parallel` 配，默认 4、上限 16，防止压垮数据库。同样不进表配置指纹，改它不会让已有删除进度失效。
+- **并发控制**：`deep` 的并发数在 `tuning.deep_parallel` 配，默认 4、硬上限 16，防止压垮数据库。每个并发 worker 要同时持有源表和归档表两条数据库连接；若连接池不够，跑 `deep` 时会自动把并发降到 `max_open_conns / 2` 并打印提示，不影响 `migrate` / `verify` / `purge`。同样不进表配置指纹，改它不会让已有删除进度失效。
 - **purge 内置闸门**：`purge` 在第一档校验通过后自动跑第二档精确闸门，**带逐块进度展示**，任一差异即拒删，无需手动先跑 `gate`。
 
 ---

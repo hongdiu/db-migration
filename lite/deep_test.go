@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -90,11 +92,122 @@ func TestMergeCompareRowsNullVsEmpty(t *testing.T) {
 	}
 }
 
+func TestMergeCompareRowsCappedTruncates(t *testing.T) {
+	// 构造超过上限的差异：源表有 DeepDiffMax+5 行、归档表为空，全部报"源表独有"。
+	rows := make([]KeyedRow, DeepDiffMax+5)
+	for i := range rows {
+		rows[i] = KeyedRow{Key: int64(i + 1), Cols: map[string]NumericValue{
+			"amount": TextValue("1"), "note": TextValue("a"),
+		}}
+	}
+	src := &sliceCursor{rows: rows}
+	dst := &sliceCursor{}
+	diffs, truncated, err := MergeCompareRowsCapped(src, dst, deepTestCols, deepTestKinds, deepTestTols, DeepDiffMax)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !truncated {
+		t.Fatal("差异超过上限应标记截断")
+	}
+	if len(diffs) != DeepDiffMax {
+		t.Fatalf("差异明细应截断到 %d 条，得到 %d", DeepDiffMax, len(diffs))
+	}
+}
+
+func TestMergeCompareRowsCappedExactLimitNotTruncated(t *testing.T) {
+	// 恰好等于上限且后面没有更多差异：不应误标"实际可能更多"。
+	rows := make([]KeyedRow, DeepDiffMax)
+	for i := range rows {
+		rows[i] = KeyedRow{Key: int64(i + 1), Cols: map[string]NumericValue{
+			"amount": TextValue("1"), "note": TextValue("a"),
+		}}
+	}
+	diffs, truncated, err := MergeCompareRowsCapped(&sliceCursor{rows: rows}, &sliceCursor{}, deepTestCols, deepTestKinds, deepTestTols, DeepDiffMax)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if truncated {
+		t.Fatal("恰好等于上限且无更多差异时不应标记截断")
+	}
+	if len(diffs) != DeepDiffMax {
+		t.Fatalf("应保留全部 %d 条，得到 %d", DeepDiffMax, len(diffs))
+	}
+}
+
+func TestMergeCompareRowsCappedUnderLimit(t *testing.T) {
+	newPair := func() (*sliceCursor, *sliceCursor) {
+		return &sliceCursor{rows: []KeyedRow{kv(1, map[string]string{"amount": "1", "note": "a"})}}, &sliceCursor{}
+	}
+	src, dst := newPair()
+	diffs, truncated, err := MergeCompareRowsCapped(src, dst, deepTestCols, deepTestKinds, deepTestTols, DeepDiffMax)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if truncated || len(diffs) != 1 {
+		t.Fatalf("未超上限不应截断，得到 %d 条、truncated=%v", len(diffs), truncated)
+	}
+	// 原签名的包装函数行为必须不变，现有调用方无需改动。
+	src, dst = newPair()
+	got, err := MergeCompareRows(src, dst, deepTestCols, deepTestKinds, deepTestTols)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("原签名包装函数行为应不变，得到 %d 条", len(got))
+	}
+}
+
+func TestFormatDeepReportMarksTruncation(t *testing.T) {
+	out := &DeepOutcome{Blocks: 3, Diffs: []DeepDiff{{Key: 1, Kind: "源表独有"}}, Truncated: true}
+	report := FormatDeepReport("orders", "orders_arc", out)
+	if !strings.Contains(report, "已达上限") || !strings.Contains(report, "截断") {
+		t.Fatalf("报告应标注截断，得到 %s", report)
+	}
+}
+
 func TestBuildDeepProgressLine(t *testing.T) {
 	line := BuildDeepProgressLine(3, 10, 65*time.Second)
 	for _, want := range []string{"全量取证进度", "30%", "3 / 10", "01:05"} {
 		if !strings.Contains(line, want) {
 			t.Errorf("进度行应包含 %q，得到 %q", want, line)
+		}
+	}
+}
+
+func TestReportFilesArePrivate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 文件系统不保存 Unix 权限位，跳过文件模式断言")
+	}
+	dir := t.TempDir()
+	now := time.Now()
+	var paths []string
+	if p, err := OutputDeepReport(dir, "orders", "deep report", now); err != nil {
+		t.Fatal(err)
+	} else {
+		paths = append(paths, p)
+	}
+	if p, err := OutputGateReport(dir, "orders", "gate report", now); err != nil {
+		t.Fatal(err)
+	} else {
+		paths = append(paths, p)
+	}
+	if p, err := writePreflightReport(dir, &PreflightResult{Table: "orders"}, nil, "", now); err != nil {
+		t.Fatal(err)
+	} else {
+		paths = append(paths, p)
+	}
+	if p, err := outputSQL(dir, "review_orders.sql", "-- sql"); err != nil {
+		t.Fatal(err)
+	} else {
+		paths = append(paths, p)
+	}
+	for _, p := range paths {
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != 0600 {
+			t.Errorf("报告文件权限应为 0600（仅文件所有者可读写），实际 %o: %s", got, p)
 		}
 	}
 }

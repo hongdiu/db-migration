@@ -76,6 +76,20 @@ func TestBuildGateQueriesStructure(t *testing.T) {
 	}
 }
 
+func TestBuildGateArchiveOnlyQueryHasKeyRange(t *testing.T) {
+	block := BlockRange{Lo: 100, Hi: 200}
+	// 无条件时源表派生表也必须带块主键范围：否则优化器可能对每块全表重建源表。
+	got := BuildGateArchiveOnlyQuery("orders", "orders_arc", "", "id", block, 0)
+	if !strings.Contains(got, "(SELECT * FROM `orders` WHERE `id` BETWEEN 100 AND 200)") {
+		t.Errorf("无条件时源表派生表应带块主键范围，得到 %s", got)
+	}
+	// 有条件时，条件与主键范围都要留在源表派生表内。
+	got = BuildGateArchiveOnlyQuery("orders", "orders_arc", "created_at < '2024-01-01'", "id", block, 50)
+	if !strings.Contains(got, "(created_at < '2024-01-01') AND `id` > 50 AND `id` BETWEEN 100 AND 200") {
+		t.Errorf("有条件时源表派生表应同时带条件与主键范围，得到 %s", got)
+	}
+}
+
 func TestBuildGateValueDiffQueryNoColumns(t *testing.T) {
 	got := BuildGateValueDiffQuery("s", "a", "", "id", nil, BlockRange{Lo: 1, Hi: 10}, 0)
 	if got != "" {

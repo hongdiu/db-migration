@@ -149,7 +149,7 @@ ORDER BY ORDINAL_POSITION;
 **不通过**：抽样关闭仍要删除 →【停止】（除非明确接受并用 `-force`，需评审）。
 
 - [ ] **2.5 输出与进度目录**
-**通过**：`output.dir`、`checkpoint.dir` 可写；目录权限仅限运维账号（复查 SQL 含主键与金额聚合）。
+**通过**：`output.dir`、`checkpoint.dir` 可写；目录权限仅限运维账号（复查 SQL 含主键与金额聚合）。程序写出的报告与 SQL 在 Linux 下为 `0600`；Windows 下 Go 不保存 Unix 权限位，权限位无效，须用 `icacls` 收紧 NTFS ACL 到运维账号。
 **不通过**：【停止】。
 
 - [ ] **2.6 账号最小权限**

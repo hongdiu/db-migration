@@ -785,7 +785,7 @@ func BuildPreflightReport(r *PreflightResult, required []ManualItem, confirmPath
 	}
 	if manual > 0 {
 		sb.WriteString("\n## 需人工确认的项\n\n")
-		sb.WriteString("逐项核实后，把确认文件里对应项改为 true，并填写 confirmed_by（确认人）与 confirmed_at：\n")
+		sb.WriteString("逐项核实后，把确认文件里对应项改为 true，并填写 confirmed_by（确认人）；confirmed_at 已预填格式示例，请改成实际签核时间：\n")
 		sb.WriteString(confirmPath + "\n\n")
 		for _, item := range required {
 			sb.WriteString(fmt.Sprintf("### %s：%s\n%s\n\n", item.ID, item.Title, item.How))
@@ -805,7 +805,7 @@ func writePreflightReport(outputDir string, r *PreflightResult, required []Manua
 	name := fmt.Sprintf("preflight_%s_%s.md", safeFileComponent(r.Table), fileStamp(at))
 	path := filepath.Join(outputDir, name)
 	content := BuildPreflightReport(r, required, confirmPath)
-	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(path, []byte(content), reportFileMode); err != nil {
 		return "", fmt.Errorf("写预检报告失败: %w", err)
 	}
 	return path, nil
@@ -856,6 +856,22 @@ func JudgeManualConfirmation(conf *ManualConfirmation, fingerprint string, requi
 	if strings.TrimSpace(conf.ConfirmedBy) == "" {
 		return fmt.Errorf("人工确认文件缺少 confirmed_by（确认人），不能匿名放行")
 	}
+	// 确认时间同样是签核的一部分：留空或随手写的字符串不能构成有效签字。
+	// 兼容两种填写习惯：带时区的 2026-11-30T10:00:00+08:00 和不带时区的 2026-11-30 10:00:00。
+	if strings.TrimSpace(conf.ConfirmedAt) == "" {
+		return fmt.Errorf("人工确认文件缺少 confirmed_at（确认时间），不能放行")
+	}
+	value := strings.TrimSpace(conf.ConfirmedAt)
+	timeOK := false
+	for _, layout := range []string{time.RFC3339, "2006-01-02 15:04:05"} {
+		if _, err := time.Parse(layout, value); err == nil {
+			timeOK = true
+			break
+		}
+	}
+	if !timeOK {
+		return fmt.Errorf("人工确认文件的 confirmed_at（确认时间）格式不合法: %q；请写成 2026-11-30 10:00:00 或 2026-11-30T10:00:00+08:00", conf.ConfirmedAt)
+	}
 	var missing []ManualItem
 	for _, item := range required {
 		if !conf.Items[item.ID] {
@@ -890,16 +906,18 @@ func WriteConfirmTemplate(dir, table, fingerprint string, required []ManualItem)
 	path := manualConfirmPath(dir, table)
 	if data, err := os.ReadFile(path); err == nil {
 		var existing ManualConfirmation
-		if json.Unmarshal(data, &existing) == nil {
-			if existing.Fingerprint == fingerprint {
-				return mergeConfirmItems(path, existing, required)
-			}
-			archived := path + "." + existing.Fingerprint
-			if err := os.Rename(path, archived); err != nil {
-				return "", fmt.Errorf("留档旧确认文件失败: %w", err)
-			}
-			fmt.Printf("配置已变更，旧人工确认文件已留档为 %s，需重新确认。\n", archived)
+		if jsonErr := json.Unmarshal(data, &existing); jsonErr != nil {
+			// 损坏文件若被静默重写，人工已填的签字会无声丢失。宁可拒绝并要求人工处置。
+			return "", fmt.Errorf("已有人工确认文件 %s 不是合法 JSON（%v），拒绝覆盖以免丢失人工签字；请人工核对并处置该文件后重新执行 preflight", path, jsonErr)
 		}
+		if existing.Fingerprint == fingerprint {
+			return mergeConfirmItems(path, existing, required)
+		}
+		archived := path + "." + existing.Fingerprint
+		if err := os.Rename(path, archived); err != nil {
+			return "", fmt.Errorf("留档旧确认文件失败: %w", err)
+		}
+		fmt.Printf("配置已变更，旧人工确认文件已留档为 %s，需重新确认。\n", archived)
 	} else if !os.IsNotExist(err) {
 		return "", fmt.Errorf("读取旧确认文件失败: %w", err)
 	}
@@ -909,6 +927,9 @@ func WriteConfirmTemplate(dir, table, fingerprint string, required []ManualItem)
 	conf := ManualConfirmation{
 		Table:       table,
 		Fingerprint: fingerprint,
+		// 预填当前时间作为格式示例；人工须改成实际签核时间。
+		// 放行仍要求 confirmed_by 与逐项 true，示例值本身不会构成签核。
+		ConfirmedAt: time.Now().Format("2006-01-02 15:04:05"),
 		Items:       make(map[string]bool, len(required)),
 		Guide:       make(map[string]string, len(required)),
 	}
@@ -1029,7 +1050,7 @@ func RunPreflightAction(ctx context.Context, db *sql.DB, cfg *Config, t *TableCf
 	}
 	fmt.Printf("生产预检报告已保存到: %s\n", reportPath)
 	if len(required) > 0 {
-		fmt.Printf("表 %s 需人工确认 %d 项，确认文件: %s\n（逐项核实后把对应项改为 true 并填写 confirmed_by / confirmed_at，然后执行 purge）\n",
+		fmt.Printf("表 %s 需人工确认 %d 项，确认文件: %s\n（逐项核实后把对应项改为 true 并填写 confirmed_by；confirmed_at 已预填示例，请改成实际签核时间，然后执行 purge）\n",
 			t.Name, len(required), confirmWritten)
 	} else {
 		fmt.Printf("表 %s 预检全部通过，无需人工确认。\n", t.Name)

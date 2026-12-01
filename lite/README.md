@@ -22,7 +22,7 @@ dbmigration-lite -config config.yaml -action gate -table orders   # 数据库端
 dbmigration-lite -config config.yaml -action deep -table orders   # 客户端全量取证（5–45 分钟）
 ```
 
-两档都支持只读副本：在 `database.verify_dsn` 配好副本连接串即可自动走副本；不配会在控制台提示改走主库。`deep` 的并发数在 `tuning.deep_parallel` 配（默认 4，上限 16）。这两项是库级/运行期配置，不进表配置指纹，改动不会让已有删除进度失效。
+两档都支持只读副本：在 `database.verify_dsn` 配好副本连接串即可自动走副本；不配会在控制台提示改走主库。`deep` 的并发数在 `tuning.deep_parallel` 配（默认 4，硬上限 16）；每个取证 worker 同时持有源表、归档表两条连接，连接池不够时会在跑 `deep` 时自动降到 `max_open_conns / 2` 并打印提示，不会因此阻止 `migrate` / `verify` / `purge`。这两项是库级/运行期配置，不进表配置指纹，改动不会让已有删除进度失效。
 
 `purge` 现在内置了第二档闸门：第一档校验通过后还会跑一次精确闸门（带进度展示），任一差异都会拒删，无需单独先跑 `gate`。
 
@@ -258,7 +258,7 @@ FLOAT 和 DOUBLE **分开用两组阈值**，不是共用一个 `abs_tolerance`�
 - **每个数值列**：附带 `COUNT(字段)` 显示非空数量，防止字段全是 NULL 时把 NULL 误看成 0。这一项工具自己也会比对，不只是列在 SQL 里；
 - **抽样部分**：列出抽中的主键清单，以及回读两张表对应行逐字段比对的 SQL。
 
-输出文件位于配置里的 `output.dir` 目录，命名格式 `review_表名_时间戳.sql`。
+输出文件位于配置里的 `output.dir` 目录，命名格式 `review_表名_时间戳.sql`。这些文件含主键、金额明细与 `SHOW GRANTS` 输出，程序在 Linux/Unix 下按 `0600` 创建（仅文件所有者可读写）；Windows 下 Go 不保存 Unix 权限位，须自行用资源管理器或 `icacls` 把 `output.dir`、`checkpoint.dir` 的 NTFS 权限收紧到运维账号，否则同机其他账号仍可能读到。
 
 ## 八、配置文件逐项说明
 
@@ -269,7 +269,7 @@ FLOAT 和 DOUBLE **分开用两组阈值**，不是共用一个 `abs_tolerance`�
 | 字段 | 含义 | 默认值 |
 |------|------|--------|
 | `database.dsn` | 数据库连接串，格式 `用户名:密码@tcp(地址:端口)/库名?parseTime=true` | 必填 |
-| `database.max_open_conns` | 最大同时打开的数据库连接数 | 10 |
+| `database.max_open_conns` | 最大同时打开的数据库连接数；全量取证时并发会自动收敛到该值的一半（至少 2 条） | 10 |
 | `database.max_idle_conns` | 保持空闲的连接数 | 5 |
 | `output.dir` | 复查 SQL 输出目录 | `./migration-output` |
 | `checkpoint.dir` | 断点进度文件目录 | `./migration-checkpoints` |

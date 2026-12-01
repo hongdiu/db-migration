@@ -221,7 +221,7 @@ func outputSQL(outputDir, name, sqlText string) (string, error) {
 		return "", fmt.Errorf("创建输出目录失败: %w", err)
 	}
 	path := filepath.Join(outputDir, name)
-	if err := os.WriteFile(path, []byte(sqlText), 0644); err != nil {
+	if err := os.WriteFile(path, []byte(sqlText), reportFileMode); err != nil {
 		return "", fmt.Errorf("写复查 SQL 文件失败: %w", err)
 	}
 	fmt.Println(sqlText)

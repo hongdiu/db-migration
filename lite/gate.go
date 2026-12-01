@@ -105,14 +105,13 @@ func BuildGateSourceOnlyQuery(src, arc, condition, keyCol string, block BlockRan
 
 // BuildGateArchiveOnlyQuery 生成"归档独有行"查询：归档表在域内有、源表找不到对应主键
 // （含源表该行已不再满足条件的情况）。
+// 源表派生表必须和归档侧一样带块范围与续跑起点：JOIN 条件已保证两侧主键相等，
+// 加上 BETWEEN 不改变结果集，却让优化器能走主键索引，避免每块都全表重建源表。
 // condition 放在源表派生表内，保证 LEFT JOIN 的 IS NULL 判定不被条件列改动干扰。
 func BuildGateArchiveOnlyQuery(src, arc, condition, keyCol string, block BlockRange, startKey int64) string {
-	srcScope := fmt.Sprintf("(SELECT * FROM %s WHERE %s)", qIdent(src), condition)
-	if condition == "" {
-		srcScope = qIdent(src)
-	}
 	return fmt.Sprintf("SELECT b.%s FROM %s b LEFT JOIN %s a ON a.%s = b.%s WHERE a.%s IS NULL LIMIT 1",
-		qIdent(keyCol), gateArchiveScope(arc, keyCol, block, startKey), srcScope,
+		qIdent(keyCol), gateArchiveScope(arc, keyCol, block, startKey),
+		gateSourceScope(src, condition, keyCol, block, startKey),
 		qIdent(keyCol), qIdent(keyCol), qIdent(keyCol))
 }
 
@@ -322,7 +321,7 @@ func OutputGateReport(outputDir, table string, report string, at time.Time) (str
 	}
 	name := fmt.Sprintf("gate_%s_%s.txt", safeFileComponent(table), fileStamp(at))
 	path := filepath.Join(outputDir, name)
-	if err := os.WriteFile(path, []byte(report), 0644); err != nil {
+	if err := os.WriteFile(path, []byte(report), reportFileMode); err != nil {
 		return "", fmt.Errorf("写精确闸门报告失败: %w", err)
 	}
 	return path, nil

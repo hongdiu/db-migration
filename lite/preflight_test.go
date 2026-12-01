@@ -126,8 +126,9 @@ func TestJudgeManualConfirmation(t *testing.T) {
 		t.Fatal("确认文件不存在应拒绝")
 	}
 	// 指纹不符：拒绝，确认结果不能沿用。
-	conf := &ManualConfirmation{Fingerprint: "old_fp", ConfirmedBy: "张三", Items: map[string]bool{
-		ManualFreezeWrites.ID: true, ManualArchiveBackup.ID: true}}
+	conf := &ManualConfirmation{Fingerprint: "old_fp", ConfirmedBy: "张三",
+		ConfirmedAt: "2026-11-30T10:00:00+08:00", Items: map[string]bool{
+			ManualFreezeWrites.ID: true, ManualArchiveBackup.ID: true}}
 	if err := JudgeManualConfirmation(conf, fingerprint, required); err == nil || !strings.Contains(err.Error(), "指纹") {
 		t.Fatalf("指纹不符应拒绝并说明原因，实际 %v", err)
 	}
@@ -146,7 +147,8 @@ func TestJudgeManualConfirmation(t *testing.T) {
 	}
 	// map 缺 key 等价于未确认。
 	conf2 := &ManualConfirmation{Fingerprint: fingerprint, ConfirmedBy: "张三",
-		Items: map[string]bool{ManualFreezeWrites.ID: true}}
+		ConfirmedAt: "2026-11-30T10:00:00+08:00",
+		Items:       map[string]bool{ManualFreezeWrites.ID: true}}
 	if err := JudgeManualConfirmation(conf2, fingerprint, required); err == nil {
 		t.Fatal("确认文件缺项应拒绝")
 	}
@@ -154,6 +156,58 @@ func TestJudgeManualConfirmation(t *testing.T) {
 	conf.Items[ManualArchiveBackup.ID] = true
 	if err := JudgeManualConfirmation(conf, fingerprint, required); err != nil {
 		t.Fatalf("全部确认应放行，实际 %v", err)
+	}
+}
+
+func TestJudgeManualConfirmationRequiresConfirmedAt(t *testing.T) {
+	required := []ManualItem{ManualFreezeWrites}
+	fingerprint := "fp123"
+	conf := &ManualConfirmation{
+		Fingerprint: fingerprint,
+		ConfirmedBy: "李四",
+		Items:       map[string]bool{ManualFreezeWrites.ID: true},
+	}
+	// 缺确认时间：拒绝。
+	if err := JudgeManualConfirmation(conf, fingerprint, required); err == nil || !strings.Contains(err.Error(), "confirmed_at") {
+		t.Fatalf("缺 confirmed_at 应拒绝，实际 %v", err)
+	}
+	// 随手写的字符串：拒绝。
+	conf.ConfirmedAt = "昨天"
+	if err := JudgeManualConfirmation(conf, fingerprint, required); err == nil || !strings.Contains(err.Error(), "confirmed_at") {
+		t.Fatalf("confirmed_at 格式不合法应拒绝，实际 %v", err)
+	}
+	// 不带时区的手写格式也要放行（已有确认文件不必重填）。
+	conf.ConfirmedAt = "2026-11-30 10:00:00"
+	if err := JudgeManualConfirmation(conf, fingerprint, required); err != nil {
+		t.Fatalf("不带时区的确认时间应放行，实际 %v", err)
+	}
+	// 带时区的完整时间：放行。
+	conf.ConfirmedAt = "2026-11-30T10:00:00+08:00"
+	if err := JudgeManualConfirmation(conf, fingerprint, required); err != nil {
+		t.Fatalf("合法 confirmed_at 应放行，实际 %v", err)
+	}
+}
+
+func TestWriteConfirmTemplateRejectsBrokenJSON(t *testing.T) {
+	dir := t.TempDir()
+	required := []ManualItem{ManualFreezeWrites}
+	path, err := WriteConfirmTemplate(dir, "orders", "fp123", required)
+	if err != nil {
+		t.Fatal(err)
+	}
+	broken := `{"table":"orders","fingerprint":"fp123","confirmed_by":"李四","items":`
+	if err := os.WriteFile(path, []byte(broken), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteConfirmTemplate(dir, "orders", "fp123", required); err == nil || !strings.Contains(err.Error(), "不是合法 JSON") {
+		t.Fatalf("损坏的确认文件应拒绝覆盖并报错，实际 %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != broken {
+		t.Fatalf("拒绝覆盖时不得改写原文件，实际 %s", data)
 	}
 }
 
@@ -174,6 +228,9 @@ func TestWriteConfirmTemplateIdempotent(t *testing.T) {
 		t.Fatalf("读取模板失败: %v", err)
 	}
 	content := string(data)
+	if strings.Contains(content, "\"confirmed_at\": \"\"") {
+		t.Fatal("模板应预填 confirmed_at 格式示例，不应留空")
+	}
 	for _, item := range required {
 		if !strings.Contains(content, "\""+item.ID+"\": false") {
 			t.Fatalf("模板应包含确认项 %s 且初值为 false，实际: %s", item.ID, content)

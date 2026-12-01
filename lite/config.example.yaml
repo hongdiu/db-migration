@@ -38,7 +38,10 @@ checkpoint:
 
 # 运行期调优，不进表配置指纹（改它不会让已有删除进度失效）。
 tuning:
-  deep_parallel: 4               # deep 全量取证并发数，默认 4，上限 16
+  # deep 全量取证并发数，默认 4，硬上限 16。
+  # 每个 worker 同时占用源表和归档表两条连接；连接池不够时跑 deep 会自动降到 max_open_conns/2
+  # 并打印提示，不会阻止 migrate/verify/purge。池子小于 2 条时 deep 会报错。
+  deep_parallel: 4
 
 tables:
   # 全表模式：表不再写入，直接用改名 + 建空表归档，瞬间完成、不搬数据、天然无误删风险。
