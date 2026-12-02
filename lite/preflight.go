@@ -1054,8 +1054,8 @@ func enforcePreflightGate(ctx context.Context, db *sql.DB, cfg *Config, t *Table
 
 // ============ 交互式人工签核 ============
 
-// BuildPreflightConsole 把预检结果按"自动校验 / 需你确认"两组逐项展示。
-// 纯函数，便于单测断言分组标题与每一项的签核含义都出现在终端输出里。
+// BuildPreflightConsole 把预检结果按"自动校验 / 需你确认"两组展示；人工组只报数量，具体项在问答阶段逐项展示。
+// 纯函数，便于单测断言分组标题与概要数量；每一项的签核含义由问答阶段输出。
 func BuildPreflightConsole(r *PreflightResult, required []ManualItem) string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "=== 表 %s 生产预检 ===\n", r.Table)
@@ -1072,12 +1072,8 @@ func BuildPreflightConsole(r *PreflightResult, required []ManualItem) string {
 		sb.WriteString("【需你确认】本次无需人工确认项。\n")
 		return sb.String()
 	}
+	// 具体项在 AskManualConfirmations 里逐项展示，此处只报数量，避免同一项打印两遍。
 	fmt.Fprintf(&sb, "\n【需你确认】逐项核实，逐项回答 y/n（共 %d 项）\n", len(required))
-	for i, item := range required {
-		fmt.Fprintf(&sb, "\n(%d/%d) %s\n", i+1, len(required), item.Title)
-		fmt.Fprintf(&sb, "      怎么核实：%s\n", item.How)
-		fmt.Fprintf(&sb, "      答 y 表示：%s\n", item.Sign)
-	}
 	return sb.String()
 }
 

@@ -505,18 +505,26 @@ func TestBuildPreflightConsoleGroupsAndSignMeaning(t *testing.T) {
 	for _, want := range []string{
 		"=== 表 orders 生产预检 ===",
 		"【自动校验】", "[通过] 主键形态", "单列整型主键 id",
-		"【需你确认】", "逐项回答 y/n", "(1/2) 源表已冻结写入", "(2/2) 条件列不会被业务更新",
-		ManualFreezeWrites.How, ManualFreezeWrites.Sign,
-		ManualConditionStable.How, ManualConditionStable.Sign,
+		"【需你确认】", "逐项回答 y/n", "共 2 项",
 	} {
 		if !strings.Contains(console, want) {
 			t.Fatalf("终端展示应包含 %q，实际:\n%s", want, console)
 		}
 	}
-	// 人工项不得在"自动校验"组重复出现：Manual 状态的项只应出现在问答组。
+	// 人工项不得在"自动校验"组重复出现：Manual 状态的项只在问答阶段展示。
 	autoSection := console[strings.Index(console, "【自动校验】"):strings.Index(console, "【需你确认】")]
 	if strings.Contains(autoSection, "入向外键") {
 		t.Fatalf("人工确认项不应出现在自动校验组:\n%s", autoSection)
+	}
+	// 概要只报数量，禁止在此逐项展开——详情由 AskManualConfirmations 在问答时展示一次。
+	for _, unwanted := range []string{
+		"(1/2)", "(2/2)", ManualFreezeWrites.Title, ManualConditionStable.Title,
+		ManualFreezeWrites.How, ManualFreezeWrites.Sign,
+		ManualConditionStable.How, ManualConditionStable.Sign,
+	} {
+		if strings.Contains(console, unwanted) {
+			t.Fatalf("概要中不应重复展示人工确认项 %q，实际:\n%s", unwanted, console)
+		}
 	}
 }
 
