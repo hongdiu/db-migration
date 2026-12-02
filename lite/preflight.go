@@ -13,10 +13,12 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -111,11 +113,21 @@ const (
 
 // ============ 人工确认项定义 ============
 
-// ManualItem 是一项必须由人核实的检查。How 写清"怎么核实"，让人拿到清单就能照做。
+// ManualItem 是一项必须由人核实的检查。
+//   - How 写清"怎么核实"，让人拿到清单就能照做；
+//   - Sign 写清"答 y 表示你承诺了什么、答错会怎样"。没有这一项，签字人面对一串
+//     false/true 不知道自己在签什么，工具把风险转嫁给别人却不给判断依据，是不可接受的。
 type ManualItem struct {
 	ID    string
 	Title string
 	How   string
+	Sign  string
+}
+
+// GuideText 是某项人工确认的完整说明：怎么核实 + 答 y 的法律/数据后果。
+// 报告、确认文件 guide、终端问答三处共用，避免口径不一致。
+func (m ManualItem) GuideText() string {
+	return m.Title + "：" + m.How + "\n答 y 表示：" + m.Sign
 }
 
 var (
@@ -123,61 +135,73 @@ var (
 		ID:    "freeze_writes",
 		Title: "源表已冻结写入",
 		How:   "让业务停止对源表的写入（或整表只读），并核对监控确认冻结期间无新数据写入。purge 会删掉 migrate 之后源表上的新修改，这是硬前提。",
+		Sign:  "你确认 purge 执行期间源表不会被写入。若冻结不实，migrate 之后产生的新修改会被删除，归档表里没有这些新数据，删除后无法恢复。",
 	}
 	ManualConditionStable = ManualItem{
 		ID:    "condition_columns_stable",
 		Title: "条件列不会被业务更新",
 		How:   "逐列确认 condition 里用到的列不是业务会 UPDATE 的列。条件列被更新会让已搬运/已删除的行集合漂移，两侧校验永久对不上。",
+		Sign:  "你确认 condition 涉及的列在搬运和删除期间不会被 UPDATE。若被更新，命中行集合会漂移，可能出现该搬的没搬、不该删的被删，且两侧校验会永久对不上。",
 	}
 	ManualRestrictedFK = ManualItem{
 		ID:    "restricted_fk_coordinated",
 		Title: "RESTRICT 外键已与业务/DBA 协调",
 		How:   "删除会被这些外键拦住导致批次中断。确认业务与 DBA 知情，或临时禁用相关约束的方案已评审。",
+		Sign:  "你确认这些外键的拦截作用已被业务与 DBA 知情接受，purge 遇到拦截会停下并交人工处置，届时由你协调，不会为跑通而强删子表数据。",
 	}
 	ManualDeleteTrigger = ManualItem{
 		ID:    "delete_trigger_evaluated",
 		Title: "DELETE 触发器已评估并接受",
 		How:   "purge 的删除会触发这些触发器，产生额外的写入或连带删除。确认触发器逻辑与业务影响已评估并接受。",
+		Sign:  "你确认触发器随 purge 删除产生的额外写入或连带删除已在评估范围内，且这些副作用会在删除时真实发生，不是只存在于测试环境。",
 	}
 	ManualUniqueIndexes = ManualItem{
 		ID:    "unique_indexes_evaluated",
 		Title: "不含主键列的唯一索引已评估",
 		How:   "确认这些唯一列在搬运期间不会被改值、也不会删除后复用（否则 ON DUPLICATE KEY UPDATE 会整行改写归档表另一行，行数校验发现不了）。清单禁止为跑通而加 -force 硬跑此项。",
+		Sign:  "你确认这些唯一列在搬运期间不会改值或复用。若判断错误，归档表会被整行改写且行数校验发现不了，等于用错误数据通过校验；此项不能用 -force 代替核实。",
 	}
 	ManualNumericColumns = ManualItem{
 		ID:    "numeric_columns_confirmed",
 		Title: "未配置的数值列不含金额/数量语义",
 		How:   "逐列确认报告中列出的未配置数值列不是金额或数量列（如状态码、计数字段）。若是，请补进 verify.numeric_fields 后重新搬运校验（该配置参与指纹）。",
+		Sign:  "你确认这些数值列不承载金额或数量语义、不需要参与校验。若判断错误，这些列的值不一致不会被数值校验发现，删除后无法追回。",
 	}
 	ManualArchiveTable = ManualItem{
 		ID:    "archive_table_confirmed",
 		Title: "已存在的归档表来源已确认",
 		How:   "归档表里已有数据但没有进度文件：确认它是此前同配置任务的归档表，而不是别的任务残留。确认不了就先人工核对表内容。",
+		Sign:  "你确认归档表里的现有数据属于本任务此前同配置的归档，而非其他任务残留。若认错来源，校验会基于错误数据得出错误结论，可能把不该删的数据删掉。",
 	}
 	ManualLongTrx = ManualItem{
 		ID:    "long_trx_confirmed",
 		Title: "长事务影响已确认",
 		How:   "存在长时间运行的事务（或无法查询事务列表）。确认它们不涉及本表，或等其结束后再执行。",
+		Sign:  "你确认这些长事务不涉及本表、或已结束。若涉及本表且仍在运行，会让比对结果不稳定或删除长时间卡住，未查清就签字等于放行一个自己没验证的前提。",
 	}
 	ManualReplication = ManualItem{
 		ID:    "replication_lag_confirmed",
 		Title: "主从延迟已确认",
 		How:   "从库延迟超过阈值（或无法查询复制状态）。确认延迟可控或已调小 batch_size 延后执行。",
+		Sign:  "你确认当前从库延迟可接受、或已调小 batch_size 延后执行。若延迟未查清，删除期间主从状态不一致，出问题时的恢复依据可能不可用。",
 	}
 	ManualCapacity = ManualItem{
 		ID:    "disk_capacity_confirmed",
 		Title: "磁盘剩余空间充足",
 		How:   "确认目标库所在主机磁盘剩余空间 ≥ 源表数据+索引大小的 1.2 倍（报告中给出了实测表大小，剩余空间需在主机上核实）。",
+		Sign:  "你确认目标主机剩余空间足以容纳归档数据。若空间不足，搬运或校验会在中途失败，留下半截数据，且此时源表未被删除，需要你清理后重跑。",
 	}
 	ManualGrants = ManualItem{
 		ID:    "account_grants_confirmed",
 		Title: "账号权限满足最小权限",
 		How:   "对照报告中 SHOW GRANTS 输出：条件模式需 SELECT/DELETE 源表、CREATE 库、SELECT/INSERT/UPDATE/DELETE 归档表；过大权限（如整库 DROP）先收紧。",
+		Sign:  "你确认所用账号权限既够用又不越权。权限不足会让删除中途失败；权限过大（如整库 DROP）则在本任务之外留下误操作风险，二者都由签字人负责。",
 	}
 	ManualArchiveBackup = ManualItem{
 		ID:    "archive_backup_done",
 		Title: "归档表已完成备份",
 		How:   "mysqldump 导出归档表，确认文件非空且可解析。这是 purge 前最后一道保险，删除后源表数据只能从这里恢复。",
+		Sign:  "你确认归档表已导出为非空且可解析的备份。这是删除后唯一的数据恢复来源；若备份实际不可用，删掉的源表数据将永久丢失。",
 	}
 )
 
@@ -785,10 +809,10 @@ func BuildPreflightReport(r *PreflightResult, required []ManualItem, confirmPath
 	}
 	if manual > 0 {
 		sb.WriteString("\n## 需人工确认的项\n\n")
-		sb.WriteString("逐项核实后，把确认文件里对应项改为 true，并填写 confirmed_by（确认人）与 confirmed_at（实际签核时间，例如 2026-11-30 10:00:00）：\n")
+		sb.WriteString("这些项在 preflight 时逐项问答确认，本报告仅作存档。确认文件由工具自动写入，无需手工编辑：\n")
 		sb.WriteString(confirmPath + "\n\n")
 		for _, item := range required {
-			sb.WriteString(fmt.Sprintf("### %s：%s\n%s\n\n", item.ID, item.Title, item.How))
+			sb.WriteString(fmt.Sprintf("### %s：%s\n%s\n\n", item.ID, item.Title, item.GuideText()))
 		}
 		sb.WriteString("全部确认后即可执行 purge；确认文件指纹与配置绑定，改配置需重新确认。\n")
 	} else {
@@ -940,7 +964,7 @@ func WriteConfirmTemplate(dir, table, fingerprint string, required []ManualItem)
 	}
 	for _, item := range required {
 		conf.Items[item.ID] = false
-		conf.Guide[item.ID] = item.Title + "：" + item.How
+		conf.Guide[item.ID] = item.GuideText()
 	}
 	data, err := json.MarshalIndent(conf, "", "  ")
 	if err != nil {
@@ -969,7 +993,7 @@ func mergeConfirmItems(path string, existing ManualConfirmation, required []Manu
 					"请人工清理已不再适用的条目后重试", path, len(existing.Items), maxConfirmItems)
 			}
 			existing.Items[item.ID] = false
-			existing.Guide[item.ID] = item.Title + "：" + item.How
+			existing.Guide[item.ID] = item.GuideText()
 			changed = true
 		}
 	}
@@ -1019,8 +1043,8 @@ func enforcePreflightGate(ctx context.Context, db *sql.DB, cfg *Config, t *Table
 		var sb strings.Builder
 		sb.WriteString(fmt.Sprintf("人工确认未完成，禁止删除: %v\n", err))
 		sb.WriteString(fmt.Sprintf("确认文件: %s\n", manualConfirmPath(cfg.Checkpoint.Dir, t.Name)))
-		sb.WriteString("请逐项人工核实后，把对应项改为 true 并填写 confirmed_by / confirmed_at；")
-		sb.WriteString("文件不存在时先执行 -action preflight -table " + t.Name + " 生成模板。本门禁不可用 -force 绕过。")
+		sb.WriteString("请在终端执行 -action preflight -table " + t.Name + "，逐项核实后回答 y/n 完成签核（签核文件由工具自动写入，无需手工编辑）；")
+		sb.WriteString("本门禁不可用 -force 绕过。")
 		return fmt.Errorf("%s", sb.String())
 	}
 	fmt.Printf("表 %s 生产预检通过：自动核对 %d 项（无否决），人工确认 %d 项已确认。\n",
@@ -1028,8 +1052,185 @@ func enforcePreflightGate(ctx context.Context, db *sql.DB, cfg *Config, t *Table
 	return nil
 }
 
-// RunPreflightAction 执行 preflight 动作：跑核对、出报告、生成确认模板。
-// 存在一票否决项时返回错误（退出码非 0），需要人工确认时退出码为 0 并指路确认文件。
+// ============ 交互式人工签核 ============
+
+// BuildPreflightConsole 把预检结果按"自动校验 / 需你确认"两组逐项展示。
+// 纯函数，便于单测断言分组标题与每一项的签核含义都出现在终端输出里。
+func BuildPreflightConsole(r *PreflightResult, required []ManualItem) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "=== 表 %s 生产预检 ===\n", r.Table)
+	sb.WriteString("【自动校验】以下由工具核对，无需你参与：\n")
+	for _, item := range r.Items {
+		// 人工项在 result.Items 里也以 PreflightManual 存在，但它在"需你确认"组逐项问答，
+		// 这里重复列一遍会让人误以为还要为它做额外动作。
+		if item.Status == PreflightManual {
+			continue
+		}
+		fmt.Fprintf(&sb, "  [%s] %s：%s\n", item.Status, item.Title, item.Detail)
+	}
+	if len(required) == 0 {
+		sb.WriteString("【需你确认】本次无需人工确认项。\n")
+		return sb.String()
+	}
+	fmt.Fprintf(&sb, "\n【需你确认】逐项核实，逐项回答 y/n（共 %d 项）\n", len(required))
+	for i, item := range required {
+		fmt.Fprintf(&sb, "\n(%d/%d) %s\n", i+1, len(required), item.Title)
+		fmt.Fprintf(&sb, "      怎么核实：%s\n", item.How)
+		fmt.Fprintf(&sb, "      答 y 表示：%s\n", item.Sign)
+	}
+	return sb.String()
+}
+
+// ErrConfirmDeclined 表示有人工确认项未答 y，签核未完成。
+var ErrConfirmDeclined = fmt.Errorf("有人工确认项未答 y")
+
+// ErrConfirmNoTerminal 表示标准输入不是交互式终端，不能做签核问答。
+var ErrConfirmNoTerminal = fmt.Errorf("交互式签核需要终端输入")
+
+// AskManualConfirmations 逐项问答收集签核：每项答 y/n，答完所有项再问确认人。
+// in/out 由调用方注入，函数本身不碰全局 stdin，便于用 strings.Reader 单测。
+// 任一项答 n 返回 ErrConfirmDeclined，不询问确认人，也不产生任何可放行的签核结果。
+func AskManualConfirmations(in *bufio.Reader, out io.Writer, required []ManualItem) (map[string]bool, string, error) {
+	answers := make(map[string]bool, len(required))
+	var declined []string
+	for i, item := range required {
+		fmt.Fprintf(out, "\n(%d/%d) %s\n", i+1, len(required), item.Title)
+		fmt.Fprintf(out, "      怎么核实：%s\n", item.How)
+		fmt.Fprintf(out, "      答 y 表示：%s\n", item.Sign)
+	readAnswer:
+		for {
+			fmt.Fprint(out, "      请回答 [y/n]: ")
+			line, err := in.ReadString('\n')
+			if err == io.EOF {
+				return nil, "", fmt.Errorf("%w: 标准输入已结束（第 %d 项未答），源表未做任何改动", ErrConfirmNoTerminal, i+1)
+			}
+			if err != nil {
+				return nil, "", fmt.Errorf("读取第 %d 项输入失败: %w", i+1, err)
+			}
+			switch strings.ToLower(strings.TrimSpace(line)) {
+			case "y", "yes":
+				answers[item.ID] = true
+				break readAnswer
+			case "n", "no":
+				answers[item.ID] = false
+				declined = append(declined, item.Title)
+				break readAnswer
+			default:
+				fmt.Fprintln(out, "      请输入 y 或 n。")
+			}
+		}
+	}
+	if len(declined) > 0 {
+		var sb strings.Builder
+		sb.WriteString(fmt.Sprintf("以下 %d 项未确认，本次签核未完成，源表未做任何改动：", len(declined)))
+		for _, title := range declined {
+			sb.WriteString("\n  - " + title)
+		}
+		sb.WriteString("\n请逐项核实后重新执行 -action preflight。")
+		return answers, "", fmt.Errorf("%w: %s", ErrConfirmDeclined, sb.String())
+	}
+	fmt.Fprint(out, "\n请输入确认人姓名（写入签核记录）: ")
+	line, err := in.ReadString('\n')
+	if err == io.EOF {
+		return nil, "", fmt.Errorf("%w: 标准输入已结束（未填写确认人），源表未做任何改动", ErrConfirmNoTerminal)
+	}
+	if err != nil {
+		return nil, "", fmt.Errorf("读取确认人失败: %w", err)
+	}
+	by := strings.TrimSpace(line)
+	if by == "" {
+		return answers, "", fmt.Errorf("确认人姓名不能为空，本次签核未完成，源表未做任何改动")
+	}
+	return answers, by, nil
+}
+
+// WriteConfirmedConfirmation 原子写入"全部已确认"的签核文件。
+// 只由交互式签核调用；时间取实际签核时刻，不用占位符，避免把模板生成时间误当签字时间。
+func WriteConfirmedConfirmation(dir, table, fingerprint string, required []ManualItem, confirmedBy string, at time.Time) (string, error) {
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return "", fmt.Errorf("创建确认目录失败: %w", err)
+	}
+	conf := ManualConfirmation{
+		Table:       table,
+		Fingerprint: fingerprint,
+		ConfirmedBy: confirmedBy,
+		ConfirmedAt: at.Format("2006-01-02 15:04:05"),
+		Items:       make(map[string]bool, len(required)),
+		Guide:       make(map[string]string, len(required)),
+	}
+	for _, item := range required {
+		conf.Items[item.ID] = true
+		conf.Guide[item.ID] = item.GuideText()
+	}
+	data, err := json.MarshalIndent(conf, "", "  ")
+	if err != nil {
+		return "", fmt.Errorf("序列化签核文件失败: %w", err)
+	}
+	path := manualConfirmPath(dir, table)
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
+		return "", fmt.Errorf("写签核临时文件失败: %w", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return "", fmt.Errorf("提交签核文件失败: %w", err)
+	}
+	return path, nil
+}
+
+// ArchiveConfirmationIfExists 把已有签核文件改名留档，确保本次未签核成功时
+// 不会有一份旧签核被 purge 误当作有效签字放行。
+func ArchiveConfirmationIfExists(dir, table string, at time.Time) error {
+	path := manualConfirmPath(dir, table)
+	if _, err := os.Stat(path); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("检查已有签核文件失败: %w", err)
+	}
+	archived := path + "." + at.Format("20060102_150405")
+	if err := os.Rename(path, archived); err != nil {
+		return fmt.Errorf("留档已有签核文件失败: %w", err)
+	}
+	fmt.Printf("已有签核文件已留档为 %s，本次需重新逐项签核。\n", archived)
+	return nil
+}
+
+// StdinIsTerminal 判断标准输入是否为交互式终端（字符设备）。
+func StdinIsTerminal() bool {
+	info, err := os.Stdin.Stat()
+	if err != nil {
+		return false
+	}
+	return (info.Mode() & os.ModeCharDevice) != 0
+}
+
+// BuildPurgeCommand 用当前命令行还原完整 purge 命令：程序名与 -config 原样保留，
+// 只替换 -action 并补 -table，避免硬编码可执行文件名和配置路径。
+func BuildPurgeCommand(args []string, table string) string {
+	parts := []string{"dbmigration-lite"}
+	if len(args) > 0 {
+		parts[0] = args[0]
+	}
+	for i := 1; i < len(args); i++ {
+		a := args[i]
+		if a == "-config" || a == "--config" {
+			if i+1 < len(args) {
+				parts = append(parts, a, args[i+1])
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-config=") || strings.HasPrefix(a, "--config=") {
+			parts = append(parts, a)
+		}
+	}
+	parts = append(parts, "-action", "purge", "-table", table)
+	return strings.Join(parts, " ")
+}
+
+// RunPreflightAction 执行 preflight 动作：跑核对、逐项展示、出报告。
+// 存在一票否决项时返回错误（退出码非 0），需人工确认时在终端逐项问答，
+// 全部确认才写入签核文件；任一项未答 y 则不留可放行文件并返回错误。
 func RunPreflightAction(ctx context.Context, db *sql.DB, cfg *Config, t *TableCfg) error {
 	result, required, err := RunPreflight(ctx, db, cfg, t)
 	if err != nil {
@@ -1037,7 +1238,7 @@ func RunPreflightAction(ctx context.Context, db *sql.DB, cfg *Config, t *TableCf
 	}
 	confirmPath := manualConfirmPath(cfg.Checkpoint.Dir, t.Name)
 	if result.HasFail() {
-		// 有否决项时不生成确认模板：先把事实问题处置掉，否则模板是无效签字的诱饵。
+		// 有否决项时不生成签核文件：先把事实问题处置掉，否则旧签核会成为无效放行的诱饵。
 		reportPath, err := writePreflightReport(cfg.Output.Dir, result, nil, confirmPath, time.Now())
 		if err != nil {
 			return err
@@ -1045,21 +1246,54 @@ func RunPreflightAction(ctx context.Context, db *sql.DB, cfg *Config, t *TableCf
 		fmt.Printf("生产预检未通过（存在一票否决项），报告已保存到: %s\n", reportPath)
 		return fmt.Errorf("表 %s 生产预检存在一票否决项，处置后请重新执行 -action preflight", t.Name)
 	}
-	confirmWritten, err := WriteConfirmTemplate(cfg.Checkpoint.Dir, t.Name, result.Fingerprint, required)
+
+	fmt.Print(BuildPreflightConsole(result, required))
+
+	if len(required) == 0 {
+		reportPath, err := writePreflightReport(cfg.Output.Dir, result, nil, confirmPath, time.Now())
+		if err != nil {
+			return err
+		}
+		fmt.Printf("\n表 %s 预检全部通过，无需人工确认；报告已保存到: %s\n", t.Name, reportPath)
+		return nil
+	}
+
+	if !StdinIsTerminal() {
+		return fmt.Errorf("%w: 表 %s 有 %d 项需人工确认，请在终端执行 -action preflight -table %s 逐项签核；报告与确认项已在上文列出",
+			ErrConfirmNoTerminal, t.Name, len(required), t.Name)
+	}
+
+	answers, by, err := AskManualConfirmations(bufio.NewReader(os.Stdin), os.Stdout, required)
+	if err != nil {
+		// 签核未完成：留档旧签核，避免 purge 误用上一次的签字放行。
+		if archiveErr := ArchiveConfirmationIfExists(cfg.Checkpoint.Dir, t.Name, time.Now()); archiveErr != nil {
+			return fmt.Errorf("签核未完成（%v），且留档旧签核文件失败: %w", err, archiveErr)
+		}
+		return err
+	}
+	// 防御：纯函数保证全 y 才返回 by，这里再核一次，避免未来改动放出带 false 的签核。
+	for _, item := range required {
+		if !answers[item.ID] {
+			return fmt.Errorf("表 %s 签核结果异常：项 %s 未确认，拒绝写入签核文件，源表未做任何改动", t.Name, item.ID)
+		}
+	}
+
+	now := time.Now()
+	if err := ArchiveConfirmationIfExists(cfg.Checkpoint.Dir, t.Name, now); err != nil {
+		return err
+	}
+	confirmWritten, err := WriteConfirmedConfirmation(cfg.Checkpoint.Dir, t.Name, result.Fingerprint, required, by, now)
 	if err != nil {
 		return err
 	}
-	reportPath, err := writePreflightReport(cfg.Output.Dir, result, required, confirmWritten, time.Now())
+	reportPath, err := writePreflightReport(cfg.Output.Dir, result, required, confirmWritten, now)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("生产预检报告已保存到: %s\n", reportPath)
-	if len(required) > 0 {
-		fmt.Printf("表 %s 需人工确认 %d 项，确认文件: %s\n（逐项核实后把对应项改为 true，并填写 confirmed_by 与 confirmed_at（实际签核时间，例如 2026-11-30 10:00:00），然后执行 purge）\n",
-			t.Name, len(required), confirmWritten)
-	} else {
-		fmt.Printf("表 %s 预检全部通过，无需人工确认。\n", t.Name)
-	}
+	fmt.Printf("\n已写入签核文件: %s\n", confirmWritten)
+	fmt.Printf("确认人: %s  签核时间: %s\n", by, now.Format("2006-01-02 15:04:05"))
+	fmt.Printf("报告已存档: %s（仅存档，无需修改）\n", reportPath)
+	fmt.Printf("源表未做任何改动。删除命令: %s\n", BuildPurgeCommand(os.Args, t.Name))
 	return nil
 }
 

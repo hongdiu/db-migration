@@ -3,7 +3,10 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -486,5 +489,180 @@ func TestWritePreflightReportFilenameUsesMillisecond(t *testing.T) {
 	}
 	if got, want := filepath.Base(path), "preflight_orders_20261130_201152_987.md"; got != want {
 		t.Fatalf("预检报告文件名应为 %q，实际 %q", want, got)
+	}
+}
+
+// ============ 交互式人工签核 ============
+
+func TestBuildPreflightConsoleGroupsAndSignMeaning(t *testing.T) {
+	r := &PreflightResult{Table: "orders", Items: []PreflightItem{
+		{ID: PreflightIDPKShape, Title: "主键形态", Status: PreflightPass, Detail: "单列整型主键 id"},
+		{ID: PreflightIDInboundFK, Title: "入向外键", Status: PreflightManual, Detail: "限制型外键"},
+	}}
+	required := []ManualItem{ManualFreezeWrites, ManualConditionStable}
+	console := BuildPreflightConsole(r, required)
+
+	for _, want := range []string{
+		"=== 表 orders 生产预检 ===",
+		"【自动校验】", "[通过] 主键形态", "单列整型主键 id",
+		"【需你确认】", "逐项回答 y/n", "(1/2) 源表已冻结写入", "(2/2) 条件列不会被业务更新",
+		ManualFreezeWrites.How, ManualFreezeWrites.Sign,
+		ManualConditionStable.How, ManualConditionStable.Sign,
+	} {
+		if !strings.Contains(console, want) {
+			t.Fatalf("终端展示应包含 %q，实际:\n%s", want, console)
+		}
+	}
+	// 人工项不得在"自动校验"组重复出现：Manual 状态的项只应出现在问答组。
+	autoSection := console[strings.Index(console, "【自动校验】"):strings.Index(console, "【需你确认】")]
+	if strings.Contains(autoSection, "入向外键") {
+		t.Fatalf("人工确认项不应出现在自动校验组:\n%s", autoSection)
+	}
+}
+
+func TestAllManualItemsHaveSignMeaning(t *testing.T) {
+	for _, item := range manualItemByID {
+		if strings.TrimSpace(item.Sign) == "" {
+			t.Errorf("确认项 %s 缺少签核含义（答 y 表示什么），用户无法知道自己在签什么", item.ID)
+		}
+		if !strings.Contains(item.GuideText(), "答 y 表示：") {
+			t.Errorf("确认项 %s 的 GuideText 未包含签核含义", item.ID)
+		}
+	}
+}
+
+func TestAskManualConfirmationsAllYes(t *testing.T) {
+	required := []ManualItem{ManualFreezeWrites, ManualArchiveBackup}
+	input := "y\nyes\n李四\n"
+	var out bytes.Buffer
+	answers, by, err := AskManualConfirmations(bufio.NewReader(strings.NewReader(input)), &out, required)
+	if err != nil {
+		t.Fatalf("全部答 y 应签核成功: %v", err)
+	}
+	if by != "李四" {
+		t.Fatalf("确认人应为 李四，实际 %q", by)
+	}
+	for _, item := range required {
+		if !answers[item.ID] {
+			t.Errorf("项 %s 应为 true", item.ID)
+		}
+	}
+	// 问答提示必须把"怎么核实"和"答 y 表示"都展示出来。
+	for _, want := range []string{"请回答 [y/n]", ManualFreezeWrites.How, ManualFreezeWrites.Sign, "请输入确认人姓名"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("问答过程应输出 %q，实际:\n%s", want, out.String())
+		}
+	}
+}
+
+func TestAskManualConfirmationsRetryInvalidAnswer(t *testing.T) {
+	required := []ManualItem{ManualFreezeWrites}
+	input := "maybe\nY\n张三\n"
+	var out bytes.Buffer
+	_, by, err := AskManualConfirmations(bufio.NewReader(strings.NewReader(input)), &out, required)
+	if err != nil {
+		t.Fatalf("非法输入后重试应成功: %v", err)
+	}
+	if by != "张三" {
+		t.Fatalf("确认人应为 张三，实际 %q", by)
+	}
+	if strings.Count(out.String(), "请输入 y 或 n。") != 1 {
+		t.Fatalf("非法输入应提示一次并重试，实际输出:\n%s", out.String())
+	}
+}
+
+func TestAskManualConfirmationsDeclined(t *testing.T) {
+	required := []ManualItem{ManualFreezeWrites, ManualArchiveBackup}
+	input := "y\nn\n" // 第二项答 n：不应再问确认人
+	var out bytes.Buffer
+	_, by, err := AskManualConfirmations(bufio.NewReader(strings.NewReader(input)), &out, required)
+	if !errors.Is(err, ErrConfirmDeclined) {
+		t.Fatalf("任一项答 n 应返回 ErrConfirmDeclined，实际 %v", err)
+	}
+	if by != "" {
+		t.Fatalf("有项未确认时不应取得确认人，实际 %q", by)
+	}
+	if !strings.Contains(err.Error(), "归档表已完成备份") {
+		t.Fatalf("拒绝信息应点名未确认项，实际 %v", err)
+	}
+	if strings.Contains(out.String(), "请输入确认人姓名") {
+		t.Fatal("有项答 n 时不应询问确认人")
+	}
+}
+
+func TestAskManualConfirmationsNoInput(t *testing.T) {
+	var out bytes.Buffer
+	_, _, err := AskManualConfirmations(bufio.NewReader(strings.NewReader("")), &out, []ManualItem{ManualFreezeWrites})
+	if !errors.Is(err, ErrConfirmNoTerminal) {
+		t.Fatalf("输入结束应返回 ErrConfirmNoTerminal，实际 %v", err)
+	}
+}
+
+func TestWriteConfirmedConfirmationPassesGate(t *testing.T) {
+	dir := t.TempDir()
+	required := []ManualItem{ManualFreezeWrites, ManualArchiveBackup}
+	fingerprint := "fp123"
+	at := time.Date(2026, 12, 2, 14, 25, 30, 0, time.Local)
+	path, err := WriteConfirmedConfirmation(dir, "orders", fingerprint, required, "张三", at)
+	if err != nil {
+		t.Fatalf("写签核文件失败: %v", err)
+	}
+	conf, err := LoadManualConfirmation(dir, "orders")
+	if err != nil {
+		t.Fatalf("读签核文件失败: %v", err)
+	}
+	if err := JudgeManualConfirmation(conf, fingerprint, required); err != nil {
+		t.Fatalf("签核文件应通过门禁: %v", err)
+	}
+	if conf.ConfirmedBy != "张三" || conf.ConfirmedAt != "2026-12-02 14:25:30" {
+		t.Fatalf("签核人/时间错误: %q / %q", conf.ConfirmedBy, conf.ConfirmedAt)
+	}
+	for _, item := range required {
+		if !conf.Items[item.ID] {
+			t.Errorf("项 %s 应为 true", item.ID)
+		}
+		if !strings.Contains(conf.Guide[item.ID], "答 y 表示：") {
+			t.Errorf("项 %s 的 guide 应含签核含义", item.ID)
+		}
+	}
+	if !strings.HasSuffix(path, "confirm_orders.json") {
+		t.Fatalf("签核文件路径错误: %s", path)
+	}
+}
+
+func TestArchiveConfirmationIfExists(t *testing.T) {
+	dir := t.TempDir()
+	if err := ArchiveConfirmationIfExists(dir, "orders", time.Now()); err != nil {
+		t.Fatalf("无文件时应静默通过: %v", err)
+	}
+	if _, err := WriteConfirmedConfirmation(dir, "orders", "fp", []ManualItem{ManualFreezeWrites}, "李四", time.Now()); err != nil {
+		t.Fatalf("写签核文件失败: %v", err)
+	}
+	if err := ArchiveConfirmationIfExists(dir, "orders", time.Date(2026, 12, 2, 14, 0, 0, 0, time.Local)); err != nil {
+		t.Fatalf("留档失败: %v", err)
+	}
+	conf, err := LoadManualConfirmation(dir, "orders")
+	if err != nil {
+		t.Fatalf("读文件失败: %v", err)
+	}
+	if conf != nil {
+		t.Fatal("留档后不应再有一份可放行的签核文件")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "confirm_orders.json.20261202_140000")); err != nil {
+		t.Fatalf("留档文件应存在: %v", err)
+	}
+}
+
+func TestBuildPurgeCommandFromArgs(t *testing.T) {
+	args := []string{"./db-migration-arm64", "-config", "config.yaml", "-action", "preflight", "-table", "orders"}
+	got := BuildPurgeCommand(args, "trans_report_flow")
+	want := "./db-migration-arm64 -config config.yaml -action purge -table trans_report_flow"
+	if got != want {
+		t.Fatalf("purge 命令应还原程序名与 config，实际 %q，期望 %q", got, want)
+	}
+	// 等号写法也要保留。
+	args2 := []string{"./dbm", "-config=my.yaml", "-action", "preflight"}
+	if got2 := BuildPurgeCommand(args2, "t"); got2 != "./dbm -config=my.yaml -action purge -table t" {
+		t.Fatalf("等号形式的 config 未保留: %q", got2)
 	}
 }
