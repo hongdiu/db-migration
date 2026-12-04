@@ -104,7 +104,7 @@ func BuildReviewSQLWithArchiveCondition(sourceTable, archiveTable, condition, ar
 	// 核对项四：随机抽样逐字段比对。
 	if len(sampleRounds) > 0 {
 		sb.WriteString("-- ========== 核对项 4：随机抽样逐字段比对（抓行级错位，如两行数据互换） ==========\n")
-		sb.WriteString("-- 抽样方式：主键分区随机取点（候选不足时降级为蓄水池抽样）；下面是抽中的主键，可回读两表所有可比对列（生成列除外）人工比对。\n")
+		sb.WriteString("-- 抽样方式：主键分区随机取点（候选不足时降级为蓄水池抽样）；下面是抽中的主键，可回读两表所有列（含生成列）人工比对。\n")
 		for r, keys := range sampleRounds {
 			if len(keys) == 0 {
 				continue
@@ -114,7 +114,7 @@ func BuildReviewSQLWithArchiveCondition(sourceTable, archiveTable, condition, ar
 				parts = append(parts, fmt.Sprintf("%d", k))
 			}
 			sb.WriteString(fmt.Sprintf("-- 第 %d 轮抽中 %d 行\n", r+1, len(keys)))
-			// 给出按主键回读两表所有可比对列（生成列除外）的 SQL，用户可直接贴到客户端对照。
+			// 给出按主键回读两表所有列（含生成列）的 SQL，用户可直接贴到客户端对照。
 			sb.WriteString(fmt.Sprintf("SELECT * FROM %s WHERE %s IN (%s) ORDER BY %s;   -- 源表\n", qIdent(sourceTable), qIdent(keyCol), strings.Join(parts, ","), qIdent(keyCol)))
 			sb.WriteString(fmt.Sprintf("SELECT * FROM %s WHERE %s IN (%s) ORDER BY %s;   -- 归档表\n\n", qIdent(archiveTable), qIdent(keyCol), strings.Join(parts, ","), qIdent(keyCol)))
 		}
@@ -151,7 +151,7 @@ func BuildSampleReviewSQLWithArchiveCondition(sourceTable, archiveTable, conditi
 	sb.WriteString("\n")
 
 	sb.WriteString("-- ========== 核对项：随机抽样逐字段比对（抓行级错位） ==========\n")
-	sb.WriteString("-- 抽样方式：主键分区随机取点（候选不足时降级为蓄水池抽样）；下面是抽中的主键，可回读两表所有可比对列（生成列除外）人工比对。\n")
+	sb.WriteString("-- 抽样方式：主键分区随机取点（候选不足时降级为蓄水池抽样）；下面是抽中的主键，可回读两表所有列（含生成列）人工比对。\n")
 	archiveExtra := ""
 	if archiveCondition != "" {
 		archiveExtra = " AND (" + archiveCondition + ")"

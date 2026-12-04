@@ -255,3 +255,190 @@ func TestReportFilesArePrivate(t *testing.T) {
 		}
 	}
 }
+
+// exactTestKinds 是全量取证精确比较测试用的列类型：score 为 DOUBLE，note 为文本。
+var exactTestCols = []string{"score", "note"}
+var exactTestKinds = map[string]NumericKind{"score": NumericDouble, "note": NumericNone}
+
+// looseTols 是被故意调大的配置容差：用来确认 deep 不受配置影响，sample 才受影响。
+var looseTols = Tolerances{
+	Float:  Tolerance{Abs: 1.0, Rel: 0.1},
+	Double: Tolerance{Abs: 1.0, Rel: 0.1},
+}
+
+func exactPair(srcScore, dstScore, srcNote, dstNote string) (*sliceCursor, *sliceCursor) {
+	src := &sliceCursor{rows: []KeyedRow{{Key: 1, Cols: map[string]NumericValue{
+		"score": TextValue(srcScore), "note": TextValue(srcNote),
+	}}}}
+	dst := &sliceCursor{rows: []KeyedRow{{Key: 1, Cols: map[string]NumericValue{
+		"score": TextValue(dstScore), "note": TextValue(dstNote),
+	}}}}
+	return src, dst
+}
+
+// TestDeepExactIgnoresConfiguredTolerance 覆盖方案 7.3 的核心口径：
+// 同一处浮点差异，抽样按配置容差放过，全量取证必须报出来。
+func TestDeepExactIgnoresConfiguredTolerance(t *testing.T) {
+	// 1.0 与 1.05：差值 0.05，远在放大的配置容差内。
+	src, dst := exactPair("1.0", "1.05", "a", "a")
+
+	sampleDiffs, err := MergeCompareRows(src, dst, exactTestCols, exactTestKinds, looseTols)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sampleDiffs) != 0 {
+		t.Fatalf("抽样口径应按配置容差放过，得到 %+v", sampleDiffs)
+	}
+
+	src, dst = exactPair("1.0", "1.05", "a", "a")
+	deepDiffs, truncated, err := MergeCompareRowsExact(src, dst, exactTestCols, exactTestKinds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if truncated {
+		t.Fatal("单行差异不应触发截断")
+	}
+	if len(deepDiffs) != 1 || deepDiffs[0].Column != "score" {
+		t.Fatalf("全量取证应按零容差报出浮点差异，得到 %+v", deepDiffs)
+	}
+}
+
+// TestDeepExactFloatBoundaries 覆盖浮点精确比较的边界：
+// 写法不同但数值相同判等、真实差异判不等、负零与零判等。
+func TestDeepExactFloatBoundaries(t *testing.T) {
+	cases := []struct {
+		name     string
+		src      string
+		dst      string
+		wantDiff bool
+	}{
+		{"数值写法不同判等", "1.0", "1.00", false},
+		{"真实差异判不等", "1.0", "1.1", true},
+		{"负零与零判等", "-0", "0", false},
+		{"完全相同判等", "3.14159", "3.14159", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src, dst := exactPair(tc.src, tc.dst, "a", "a")
+			diffs, _, err := MergeCompareRowsExact(src, dst, exactTestCols, exactTestKinds)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantDiff && len(diffs) != 1 {
+				t.Fatalf("应报出差异，得到 %+v", diffs)
+			}
+			if !tc.wantDiff && len(diffs) != 0 {
+				t.Fatalf("不应报差异，得到 %+v", diffs)
+			}
+		})
+	}
+}
+
+// TestDeepExactNullAndTextBoundaries 覆盖 NULL 与 0、空字符串严格区分，文本大小写敏感。
+func TestDeepExactNullAndTextBoundaries(t *testing.T) {
+	// NULL 与 0。
+	src := &sliceCursor{rows: []KeyedRow{{Key: 1, Cols: map[string]NumericValue{
+		"score": NullValue(), "note": TextValue("a"),
+	}}}}
+	dst := &sliceCursor{rows: []KeyedRow{{Key: 1, Cols: map[string]NumericValue{
+		"score": TextValue("0"), "note": TextValue("a"),
+	}}}}
+	diffs, _, err := MergeCompareRowsExact(src, dst, exactTestCols, exactTestKinds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(diffs) != 1 || diffs[0].Column != "score" {
+		t.Fatalf("NULL 与 0 应判为差异，得到 %+v", diffs)
+	}
+
+	// NULL 与空字符串。
+	src = &sliceCursor{rows: []KeyedRow{{Key: 1, Cols: map[string]NumericValue{
+		"score": TextValue("1"), "note": NullValue(),
+	}}}}
+	dst = &sliceCursor{rows: []KeyedRow{{Key: 1, Cols: map[string]NumericValue{
+		"score": TextValue("1"), "note": TextValue(""),
+	}}}}
+	diffs, _, err = MergeCompareRowsExact(src, dst, exactTestCols, exactTestKinds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(diffs) != 1 || diffs[0].Column != "note" {
+		t.Fatalf("NULL 与空字符串应判为差异，得到 %+v", diffs)
+	}
+
+	// 两侧都是 NULL：相等。
+	src = &sliceCursor{rows: []KeyedRow{{Key: 1, Cols: map[string]NumericValue{
+		"score": NullValue(), "note": NullValue(),
+	}}}}
+	dst = &sliceCursor{rows: []KeyedRow{{Key: 1, Cols: map[string]NumericValue{
+		"score": NullValue(), "note": NullValue(),
+	}}}}
+	diffs, _, err = MergeCompareRowsExact(src, dst, exactTestCols, exactTestKinds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(diffs) != 0 {
+		t.Fatalf("两侧均为 NULL 应判等，得到 %+v", diffs)
+	}
+
+	// 文本大小写不同：按字符串精确比较，必须报差异。
+	src, dst = exactPair("1", "1", "A", "a")
+	diffs, _, err = MergeCompareRowsExact(src, dst, exactTestCols, exactTestKinds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(diffs) != 1 || diffs[0].Column != "note" {
+		t.Fatalf("文本大小写不同应判为差异，得到 %+v", diffs)
+	}
+}
+
+// TestDeepExactReportsNaNAndInf 确认 NaN/Inf 明确报差异并说明原因，不静默放过。
+func TestDeepExactReportsNaNAndInf(t *testing.T) {
+	cases := []struct {
+		name     string
+		src      string
+		dst      string
+		wantWord string
+	}{
+		{"一侧 NaN", "NaN", "1.0", "NaN"},
+		{"两侧都是 NaN", "NaN", "NaN", "NaN"},
+		{"一侧 Inf", "Inf", "1.0", "Inf"},
+		{"两侧都是 Inf", "Inf", "Inf", "Inf"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src, dst := exactPair(tc.src, tc.dst, "a", "a")
+			diffs, _, err := MergeCompareRowsExact(src, dst, exactTestCols, exactTestKinds)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(diffs) != 1 {
+				t.Fatalf("%s 应报出差异，得到 %+v", tc.name, diffs)
+			}
+			if !strings.Contains(diffs[0].Reason, tc.wantWord) {
+				t.Fatalf("差异说明应点明 %s，得到 %q", tc.wantWord, diffs[0].Reason)
+			}
+		})
+	}
+}
+
+// TestCompareExactRowMatchesSampleExceptTolerance 确认精确行比较入口与抽样口径只在浮点阈值上不同：
+// 整数、定点小数与非数值列的判定完全一致。
+func TestCompareExactRowMatchesSampleExceptTolerance(t *testing.T) {
+	cols := []string{"amount", "note"}
+	kinds := map[string]NumericKind{"amount": NumericDecimal, "note": NumericNone}
+	srcRow := map[string]NumericValue{"amount": TextValue("10.00"), "note": TextValue("a")}
+	dstRow := map[string]NumericValue{"amount": TextValue("10.0"), "note": TextValue("a")}
+
+	if diffs := CompareExactRow(1, cols, kinds, srcRow, dstRow); len(diffs) != 0 {
+		t.Fatalf("定点小数写法不同应判等，得到 %+v", diffs)
+	}
+	if diffs := CompareSampledRow(1, cols, kinds, srcRow, dstRow, looseTols); len(diffs) != 0 {
+		t.Fatalf("抽样口径同样应判等，得到 %+v", diffs)
+	}
+
+	dstRow["amount"] = TextValue("10.01")
+	if diffs := CompareExactRow(1, cols, kinds, srcRow, dstRow); len(diffs) != 1 {
+		t.Fatalf("定点小数真实差异应报出，得到 %+v", diffs)
+	}
+}

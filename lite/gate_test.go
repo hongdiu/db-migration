@@ -6,7 +6,9 @@ import (
 	"time"
 )
 
-func TestBuildGateColumnsSkipsGeneratedAndKey(t *testing.T) {
+// 生成列必须参与数据库端闸门比较：写入时排除，读取时纳入，
+// 这样"结构一致但算出来的值不同"才能被发现。只跳过主键列（JOIN 条件已覆盖）。
+func TestBuildGateColumnsIncludesGeneratedSkipsKey(t *testing.T) {
 	cols := []ColumnMeta{
 		{Name: "id", DataType: "bigint"},
 		{Name: "amount", DataType: "decimal"},
@@ -15,14 +17,33 @@ func TestBuildGateColumnsSkipsGeneratedAndKey(t *testing.T) {
 		{Name: "stored_calc", DataType: "int", Extra: "STORED GENERATED"},
 	}
 	got := buildGateColumns(cols, "id")
-	if len(got) != 2 {
-		t.Fatalf("应保留 amount、note 两列，得到 %d 列: %+v", len(got), got)
+	if len(got) != 4 {
+		t.Fatalf("应保留 amount、note、calc、stored_calc 四列，得到 %d 列: %+v", len(got), got)
 	}
 	if got[0].Name != "amount" || got[0].NeedBinary {
 		t.Errorf("amount 应为数值列、不用 BINARY: %+v", got[0])
 	}
 	if got[1].Name != "note" || !got[1].NeedBinary {
 		t.Errorf("note 应为文本列、需要 BINARY: %+v", got[1])
+	}
+	// 生成列按其数据类型决定比较方式，整型生成列走空值安全等于。
+	for _, i := range []int{2, 3} {
+		if got[i].NeedBinary {
+			t.Errorf("整型生成列 %s 不应用 BINARY: %+v", got[i].Name, got[i])
+		}
+	}
+}
+
+// 生成列必须出现在字段不一致查询里，否则生成列的差异永远查不出。
+func TestBuildGateValueDiffQueryCoversGeneratedColumns(t *testing.T) {
+	cols := buildGateColumns([]ColumnMeta{
+		{Name: "id", DataType: "bigint"},
+		{Name: "amount", DataType: "decimal"},
+		{Name: "calc", DataType: "int", Extra: "VIRTUAL GENERATED"},
+	}, "id")
+	diff := BuildGateValueDiffQuery("orders", "orders_arc", "", "id", cols, BlockRange{Lo: 1, Hi: 10}, 0)
+	if !strings.Contains(diff, "a.`calc` <=> b.`calc`") {
+		t.Errorf("字段不一致查询应覆盖生成列，得到 %s", diff)
 	}
 }
 

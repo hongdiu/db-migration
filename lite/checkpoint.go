@@ -41,23 +41,76 @@ type PurgeProgress struct {
 	Resuming      bool
 }
 
+// ProgressVerdict 是对进度文件的统一判定结果。
+// sample、gate、deep、verify 四个只读校验命令与 purge 共用这一套解释，
+// 避免同一个进度文件在不同命令里被理解成两种含义。
+type ProgressVerdict struct {
+	Stage         string // 进度阶段；无进度文件时为空
+	StartKey      int64  // 本次起点；只有 purging 且指纹一致时才可能大于 0
+	DeletedBefore int64  // purging 阶段已累计删除行数
+	Resuming      bool   // 是否沿用删除游标
+	Skip          bool   // 删除已完成且指纹一致：无需再校验或删除
+}
+
+// JudgeProgress 按阶段判定进度文件能否使用。纯函数：不读文件、不碰数据库，便于逐阶段单测。
+//
+//	无进度 / copied / 未知阶段：起点 0、不跳过，不因指纹不一致阻断只读校验。
+//	purging：指纹必须一致、内容必须合法，否则报错；一致时沿用 PurgeLastKey 作起点。
+//	purged：指纹一致则声明删除已完成并跳过；不一致则报错，不能声明"源表已无数据"。
+//
+// copied 阶段不校验指纹：搬运不改动源表，指纹不一致时也没有删除游标可用，
+// 源表数据完整，从 0 做只读校验是安全的。删除路径的严格指纹门禁仍由生产预检
+// 与 JudgePurgeProgress 负责，这里不放松。
+func JudgeProgress(cp *Checkpoint, fingerprint string) (ProgressVerdict, error) {
+	if cp == nil {
+		return ProgressVerdict{}, nil
+	}
+	switch cp.Stage {
+	case "copied":
+		return ProgressVerdict{Stage: cp.Stage}, nil
+	case "purged":
+		if ShouldSkipWhenPurged(cp, fingerprint) {
+			return ProgressVerdict{Stage: cp.Stage, Skip: true}, nil
+		}
+		return ProgressVerdict{}, fmt.Errorf("删除进度文件标记为已删除完成，但指纹 %s 与当前配置 %s 不一致。"+
+			"进度属于另一份配置，既不能据此声明源表已无数据，也不能直接跳过校验；"+
+			"请把配置改回删除完成时的值后重跑", cp.Fingerprint, fingerprint)
+	case "purging":
+		if cp.Fingerprint != fingerprint {
+			// 这里不能建议"删进度文件重来"：已经删掉的数据不会回到源表，
+			// 从起点重新校验会永远差那批已删行数，直接卡死。
+			return ProgressVerdict{}, fmt.Errorf("删除进度文件指纹 %s 与当前配置 %s 不一致。"+
+				"已删除的数据不会回到源表，删掉进度文件重来会让两侧永久对不上。"+
+				"请把配置改回删除开始时的值；若确认要换配置，需先人工把进度文件里的 purge_last_key/purge_deleted 改成实际删除位置", cp.Fingerprint, fingerprint)
+		}
+		if cp.PurgeLastKey < 0 || cp.PurgeDeleted < 0 {
+			return ProgressVerdict{}, fmt.Errorf("删除进度文件内容异常（last=%d deleted=%d），拒绝继续（不猜测起点）",
+				cp.PurgeLastKey, cp.PurgeDeleted)
+		}
+		return ProgressVerdict{
+			Stage:         cp.Stage,
+			StartKey:      cp.PurgeLastKey,
+			DeletedBefore: cp.PurgeDeleted,
+			Resuming:      true,
+		}, nil
+	default:
+		// 未知阶段不猜语义，按无删除进度处理。
+		return ProgressVerdict{Stage: cp.Stage}, nil
+	}
+}
+
 // JudgePurgeProgress 判断进度文件能否用于删除续跑。
-// 配置指纹不一致时拒绝续跑，避免用旧进度删新条件的数据。
+// 内部委托 JudgeProgress，与只读校验命令共用同一套阶段/指纹/内容判定，
+// 不再对同一份进度文件维护第二套解释。
 func JudgePurgeProgress(cp *Checkpoint, fingerprint string) (PurgeProgress, error) {
-	if cp == nil || cp.Stage != "purging" {
+	v, err := JudgeProgress(cp, fingerprint)
+	if err != nil {
+		return PurgeProgress{}, err
+	}
+	if !v.Resuming {
 		return PurgeProgress{}, nil
 	}
-	if cp.Fingerprint != fingerprint {
-		// 这里不能建议"删进度文件重来"：已经删掉的数据不会回到源表，
-		// 从起点重新校验会永远差那批已删行数，直接卡死。
-		return PurgeProgress{}, fmt.Errorf("删除进度文件指纹 %s 与当前配置 %s 不一致。"+
-			"已删除的数据不会回到源表，删掉进度文件重来会让两侧永久对不上。"+
-			"请把配置改回删除开始时的值；若确认要换配置，需先人工把进度文件里的 purge_last_key/purge_deleted 改成实际删除位置", cp.Fingerprint, fingerprint)
-	}
-	if cp.PurgeLastKey < 0 || cp.PurgeDeleted < 0 {
-		return PurgeProgress{}, fmt.Errorf("删除进度文件内容异常（last=%d deleted=%d），拒绝续跑", cp.PurgeLastKey, cp.PurgeDeleted)
-	}
-	return PurgeProgress{StartKey: cp.PurgeLastKey, DeletedBefore: cp.PurgeDeleted, Resuming: true}, nil
+	return PurgeProgress{StartKey: v.StartKey, DeletedBefore: v.DeletedBefore, Resuming: true}, nil
 }
 
 // PurgeRecovery 是对"上次已发起、尚未确认"的那批删除的判定结果。
@@ -66,6 +119,29 @@ type PurgeRecovery struct {
 	Applied    bool  // 该批已确认删除完成
 	StartKey   int64 // 恢复后应使用的删除起点（已删时为该批终点）
 	Deleted    int64 // 恢复后应使用的累计删除行数
+}
+
+// JudgePendingStage 判断进度文件里的"未确认删除批次"是否处于合法阶段。
+//
+// 删除意图只在 purging 阶段产生：RunPurge 落意图时 stage 一定是 purging。
+// 其他阶段（copied / purged / 未知）却带着 pending 字段，说明进度文件被手工改坏或
+// 来自异常中断。这批删除是否已经生效无法凭阶段猜出，也不能当作不存在直接跳过
+// （跳过会让校验起点压在已删区间上，或让删除续跑漏掉这批），必须停下交人工核对。
+//
+// 纯函数：只做阶段判定，不读文件、不碰数据库，purge 与只读校验共用这一条口径。
+func JudgePendingStage(cp *Checkpoint) error {
+	if cp == nil || cp.PurgePendingRows <= 0 {
+		return nil
+	}
+	if cp.Stage != "purging" {
+		return fmt.Errorf("删除进度文件内容异常：阶段为 %s，却留着未确认的删除批次（主键 (%d, %d]，%d 行）。"+
+			"删除意图只会在 purging 阶段产生，说明进度文件被手工改过或来自异常中断；"+
+			"这批删除是否已生效无法自动判定，不能当作不存在直接跳过。"+
+			"请人工核对源表在该区间的实际行数，并把进度文件里的 purge_last_key/purge_deleted/"+
+			"purge_pending_from/purge_pending_to/purge_pending_rows 改成实际值后再重跑",
+			cp.Stage, cp.PurgePendingFrom, cp.PurgePendingTo, cp.PurgePendingRows)
+	}
+	return nil
 }
 
 // JudgePendingPurge 根据"本批区间内源表剩余行数"判定上次发起的那批删除是否已生效。

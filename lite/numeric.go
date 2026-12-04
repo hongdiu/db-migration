@@ -80,6 +80,11 @@ func (t Tolerances) For(kind NumericKind) Tolerance {
 	return t.Float
 }
 
+// ExactTolerances 是零容差阈值。
+// 全量取证（deep）用它做逐字段精确比较，不读取配置里的浮点容差：
+// deep 的定位是"全量逐字段精确取证"，沿用抽样容差会让被调大的容差放过真实差异。
+func ExactTolerances() Tolerances { return Tolerances{} }
+
 // NumericValue 是从数据库读出的一个值。
 // IsNull 为 true 时，无论 Raw 是什么都按 NULL 处理，不与 0 或空串相等。
 type NumericValue struct {
@@ -151,7 +156,12 @@ func compareFloat(a, b string, kind NumericKind, tol Tolerance) (bool, string) {
 	}
 	if math.IsNaN(fa) || math.IsNaN(fb) {
 		// NaN 与任何值（含自身）都不等，单独说明。
-		return false, fmt.Sprintf("出现 NaN：源=%s，目标=%s", a, b)
+		return false, fmt.Sprintf("出现 NaN：源=%s，目标=%s（MySQL 正常不存 NaN，按差异报出，请人工核对）", a, b)
+	}
+	if math.IsInf(fa, 0) || math.IsInf(fb, 0) {
+		// Inf 减 Inf 得 NaN，会让下面的差值判定给出语义不准的说明。
+		// MySQL 正常不存 Inf，直接按差异报出并说明，不静默放过。
+		return false, fmt.Sprintf("出现 Inf：源=%s，目标=%s（MySQL 正常不存 Inf，按差异报出，请人工核对）", a, b)
 	}
 	diff := math.Abs(fa - fb)
 	scale := math.Max(math.Abs(fa), math.Abs(fb))

@@ -33,13 +33,11 @@ type GateColumn struct {
 }
 
 // buildGateColumns 从列元数据构造参与比较的列。
-// 跳过生成列（两侧都不能显式写入，结构校验已保证一致）与主键列（JOIN 条件已覆盖）。
+// 生成列也纳入比较：写入时不能显式写生成列，但读取比对生成列的最终计算结果
+// 能发现"结构一致、算出来的值不同"这类差异。跳过主键列（JOIN 条件已覆盖）。
 func buildGateColumns(cols []ColumnMeta, keyCol string) []GateColumn {
 	var out []GateColumn
 	for _, c := range cols {
-		if isGeneratedColumn(c.Extra) {
-			continue
-		}
 		if strings.EqualFold(c.Name, keyCol) {
 			continue
 		}
@@ -215,20 +213,21 @@ func RunGate(ctx context.Context, db *sql.DB, t *TableCfg, startKey int64) (*Gat
 	}
 	cols := buildGateColumns(colsMeta, keyCol)
 
-	var lo, hi sql.NullInt64
-	rangeSQL := fmt.Sprintf("SELECT MIN(%s), MAX(%s) FROM %s%s", qIdent(keyCol), qIdent(keyCol), qIdent(t.ArchiveTable), sampleWhere(BuildSampleWhereByKey(keyCol, startKey)))
-	if err := db.QueryRowContext(ctx, rangeSQL).Scan(&lo, &hi); err != nil {
-		return nil, fmt.Errorf("读取归档表主键范围失败: %w", err)
+	// 比对范围由源表与归档表共同决定：只按归档表 MIN/MAX 划范围会漏掉落在归档范围之外的
+	// 源表独有数据，归档表为空时更会直接零分块通过。详见 keyrange.go。
+	kr, err := EffectiveKeyRange(ctx, db, t, keyCol, startKey)
+	if err != nil {
+		return nil, err
 	}
 
 	out := &GateOutcome{}
-	if !lo.Valid || !hi.Valid {
+	if !kr.Valid {
 		return out, nil
 	}
-	blockSize := FitBlockSize(lo.Int64, hi.Int64, t.Verify.BlockSize, t.Verify.BlockCountMax)
-	blocks := MakeBlocks(lo.Int64, hi.Int64, blockSize)
+	blockSize := FitBlockSize(kr.Lo, kr.Hi, t.Verify.BlockSize, t.Verify.BlockCountMax)
+	blocks := MakeBlocks(kr.Lo, kr.Hi, blockSize)
 	out.Blocks = len(blocks)
-	out.Rows = hi.Int64 - lo.Int64 + 1
+	out.Rows = KeySpan(kr)
 
 	started := time.Now()
 	lastPercent := -1
@@ -251,30 +250,22 @@ func RunGate(ctx context.Context, db *sql.DB, t *TableCfg, startKey int64) (*Gat
 	return out, nil
 }
 
-// gateStartKey 计算精确闸门的比对起点：复用删除进度逻辑，只比尚未删除的部分。
+// gateStartKey 计算精确闸门的比对起点：复用统一的删除进度解析，只比尚未删除的部分。
 // 返回 (起点, 是否跳过)。删除已完成且指纹一致时无需再比。
-func gateStartKey(ctx context.Context, db *sql.DB, cfg *Config, t *TableCfg, keyCol string) (int64, bool, error) {
-	cp, err := LoadCheckpoint(cfg.Checkpoint.Dir, t.Name)
+// 保留函数名以减小调用方改动，内部委托 resolveVerifyStart；deep 通过本函数获得一致行为。
+//
+// action 是调用方的动作名（"精确闸门" / "全量取证"），用于生成"删除已完成、无需再跑"的提示。
+// 不能写死：deep 复用本函数时若沿用"精确闸门"，跳过提示会与实际执行的命令对不上。
+func gateStartKey(ctx context.Context, db *sql.DB, cfg *Config, t *TableCfg, keyCol, action string) (int64, bool, error) {
+	verdict, err := resolveVerifyStart(ctx, db, cfg, t, keyCol)
 	if err != nil {
 		return 0, false, err
 	}
-	fingerprint := ConfigFingerprint(*t)
-	if ShouldSkipWhenPurged(cp, fingerprint) {
-		fmt.Printf("表 %s 的删除已按当前配置完成，精确闸门无需再跑。\n", t.Name)
+	if verdict.Skip {
+		fmt.Print(PurgeDoneNotice(t.Name, action))
 		return 0, true, nil
 	}
-	startKey := int64(0)
-	if cp != nil && cp.Stage == "purging" {
-		startKey = cp.PurgeLastKey
-	}
-	if cp != nil && cp.PurgePendingRows > 0 {
-		rec, err := recoverPendingPurgeBatch(ctx, db, t, keyCol, cp)
-		if err != nil {
-			return 0, false, err
-		}
-		startKey = SampleStartKeyWithPending(cp, *rec, startKey)
-	}
-	return startKey, false, nil
+	return verdict.StartKey, false, nil
 }
 
 // DoGate 执行第二档精确闸门动作：探测主键、算起点、逐块比对、出差异报告。
@@ -288,7 +279,7 @@ func DoGate(ctx context.Context, db *sql.DB, cfg *Config, t *TableCfg) error {
 	if err != nil {
 		return err
 	}
-	startKey, skip, err := gateStartKey(ctx, db, cfg, t, keyCol)
+	startKey, skip, err := gateStartKey(ctx, db, cfg, t, keyCol, "精确闸门")
 	if err != nil {
 		return err
 	}

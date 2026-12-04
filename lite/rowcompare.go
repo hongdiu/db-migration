@@ -1,14 +1,14 @@
 // 抽样行的逐字段比对。
 //
-// 对抽中的每个主键，分别回读源表和归档表的所有可比对列（生成列除外），逐字段比对。
+// 对抽中的每个主键，分别回读源表和归档表的所有列（含生成列），逐字段比对。
 // 这能抓出求和/计数发现不了的行级错位：比如两行数据互换，两边 SUM 一样、COUNT 一样，
 // 但抽中其中一行回读时，该行的每个字段都对不上。
 //
 // 比对规则：
 //   - 数值列按类型：整数/定点小数零容差，浮点绝对+相对双容差（复用 CompareNumbers）。
 //   - 非数值列（文本、日期等）：按字符串精确比对。
-//   - NULL 与 0、空串严格区分；生成列跳过（两边都不能显式插入，只读比对也不纳入），
-//     所以报告里说的是"所有可比对列"，不是"全部字段"。
+//   - NULL 与 0、空串严格区分；生成列参与读取比对（写入时排除，读取时纳入），
+//     用来验证生成列的最终计算结果。
 package main
 
 import (
@@ -27,7 +27,7 @@ type RowDiff struct {
 	Reason string
 }
 
-// CompareSampledRow 比对单个主键在两张表的所有可比对列（生成列除外）。
+// CompareSampledRow 比对单个主键在两张表的所有列（含生成列）。
 // srcRow / dstRow 都是 列名 -> 值 的映射，值用 NumericValue 保留 NULL 语义。
 // kinds 是列名 -> 数值类别（非数值列为 NumericNone）。
 // 返回该行的差异列表，空表示完全一致。
@@ -56,7 +56,19 @@ func displayValue(v NumericValue) string {
 	return v.Raw
 }
 
-// readRow 按主键回读一张表的所有可比对列（生成列除外）。
+// CompareExactRow 按零容差逐字段比对一行，供全量取证（deep）使用。
+//
+// 与 CompareSampledRow 的差别只在浮点口径：
+//   - 整数、定点小数本来就是零容差精确比较；
+//   - FLOAT、DOUBLE 也按数值精确比较，不使用配置里的绝对/相对容差。
+//
+// 数值写法不同但数值相同（1.0 与 1.00）仍判为相等；0 与 -0 按数值相等；
+// NULL 只与 NULL 相等，与 0、空字符串严格区分；非数值列按字符串精确比较。
+func CompareExactRow(key int64, columns []string, kinds map[string]NumericKind, srcRow, dstRow map[string]NumericValue) []RowDiff {
+	return CompareSampledRow(key, columns, kinds, srcRow, dstRow, ExactTolerances())
+}
+
+// readRow 按主键回读一张表的所有列（含生成列）。
 func readRow(ctx context.Context, db *sql.DB, table string, columns []string, keyCol string, key int64) (map[string]NumericValue, error) {
 	colList := strings.Join(columns, ",")
 	q := fmt.Sprintf("SELECT %s FROM %s WHERE %s = %d", colList, qIdent(table), qIdent(keyCol), key)
@@ -91,7 +103,9 @@ func readRow(ctx context.Context, db *sql.DB, table string, columns []string, ke
 	return row, rows.Err()
 }
 
-// sampleColumns 返回参与逐字段比对的列（跳过生成列）及类型映射。
+// sampleColumns 返回参与逐字段比对的列及类型映射。
+// 生成列也纳入读取范围：迁移写入时不能显式写生成列（MySQL 不允许），
+// 但读取比对生成列的最终计算结果能发现"结构一致、算出来的值不同"这类差异。
 func sampleColumns(ctx context.Context, db *sql.DB, table string) ([]string, map[string]NumericKind, error) {
 	cols, err := tableColumns(ctx, db, table)
 	if err != nil {
@@ -100,9 +114,6 @@ func sampleColumns(ctx context.Context, db *sql.DB, table string) ([]string, map
 	var names []string
 	kinds := make(map[string]NumericKind, len(cols))
 	for _, c := range cols {
-		if isGeneratedColumn(c.Extra) {
-			continue
-		}
 		names = append(names, qIdent(c.Name))
 		kinds[c.Name] = NumericKindFromDBType(c.DataType)
 	}
@@ -133,7 +144,7 @@ func judgeSampleRowPresence(srcRow, dstRow map[string]NumericValue) (RowDiff, bo
 	return RowDiff{}, false
 }
 
-// CompareSampleRound 比对一轮抽样：逐主键回读两表所有可比对列（生成列除外）并比对。
+// CompareSampleRound 比对一轮抽样：逐主键回读两表所有列（含生成列）并比对。
 func CompareSampleRound(ctx context.Context, db *sql.DB, source, archive, keyCol string, columns []string, kinds map[string]NumericKind, keys []int64, tols Tolerances) (SampleVerdict, error) {
 	v := SampleVerdict{Round: 0, Pass: true, Sampled: len(keys)}
 	for _, key := range keys {

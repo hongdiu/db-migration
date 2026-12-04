@@ -48,15 +48,76 @@ type ColumnMeta struct {
 	// 只比 DataType 会漏掉 varchar(10) 与 varchar(255) 这类差异，结构比对用这一列。
 	ColumnType string
 	Extra      string
+	// IsNullable 取值为 YES / NO，严格比较。
+	IsNullable string
+	// ColumnDefault 为 NULL 表示"无默认值 / DEFAULT NULL"。
+	// 非 NULL 时按字符串字面量原样比较，保留大小写：'A' 与 'a' 必须判为不同。
+	ColumnDefault sql.NullString
+	// CharacterSetName / CollationName 只对字符类型列有意义，非字符列为 NULL。
+	CharacterSetName sql.NullString
+	CollationName    sql.NullString
+	// GenerationExpression 是生成列的表达式；普通列为空串。
+	// 只清理首尾空白，不做语义改写：语义相同但写法不同的表达式一律判为不一致。
+	GenerationExpression string
+}
+
+// isCharacterType 判断是否为字符类型列。字符集与排序规则只对这类列比较。
+func isCharacterType(dataType string) bool {
+	switch strings.ToLower(strings.TrimSpace(dataType)) {
+	case "char", "varchar", "tinytext", "text", "mediumtext", "longtext", "enum", "set":
+		return true
+	default:
+		return false
+	}
+}
+
+// generatedKind 只区分"虚拟生成列 / 存储生成列 / 普通列"三种。
+// 不整串比较 EXTRA：MySQL 8 的 EXTRA 还可能带 DEFAULT_GENERATED、
+// on update CURRENT_TIMESTAMP 等，整串比较会把同结构表误判为不一致。
+func generatedKind(extra string) string {
+	u := strings.ToUpper(extra)
+	switch {
+	case strings.Contains(u, "VIRTUAL GENERATED"):
+		return "虚拟生成列"
+	case strings.Contains(u, "STORED GENERATED"):
+		return "存储生成列"
+	default:
+		return "普通列"
+	}
 }
 
 // tableColumns 读取表的全部列（按定义顺序）。
+//
+// 优先读取完整属性（可空、默认值、字符集、排序规则、生成表达式）；
+// 旧版本 MySQL 没有 GENERATION_EXPRESSION 列，此时降级为只读基础属性，
+// 生成属性种类仍能从 EXTRA 判定，结构比对的其余收紧项不受影响。
 func tableColumns(ctx context.Context, db *sql.DB, table string) ([]ColumnMeta, error) {
-	rows, err := db.QueryContext(ctx, `
-		SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IFNULL(EXTRA,'')
+	cols, err := queryColumns(ctx, db, table, `
+		SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IFNULL(EXTRA,''),
+		       IFNULL(IS_NULLABLE,''), COLUMN_DEFAULT, CHARACTER_SET_NAME, COLLATION_NAME,
+		       IFNULL(GENERATION_EXPRESSION,'')
 		FROM information_schema.COLUMNS
 		WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?
-		ORDER BY ORDINAL_POSITION`, table)
+		ORDER BY ORDINAL_POSITION`)
+	if err == nil {
+		return cols, nil
+	}
+	// 只在"元数据视图缺列"时降级；权限、连接等其它错误不能被静默吞掉。
+	msg := strings.ToLower(err.Error())
+	if !strings.Contains(msg, "generation_expression") && !strings.Contains(msg, "unknown column") {
+		return nil, err
+	}
+	return queryColumns(ctx, db, table, `
+		SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IFNULL(EXTRA,''),
+		       IFNULL(IS_NULLABLE,''), COLUMN_DEFAULT, CHARACTER_SET_NAME, COLLATION_NAME, ''
+		FROM information_schema.COLUMNS
+		WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?
+		ORDER BY ORDINAL_POSITION`)
+}
+
+// queryColumns 执行列元数据查询并扫描成 ColumnMeta 列表。
+func queryColumns(ctx context.Context, db *sql.DB, table, query string) ([]ColumnMeta, error) {
+	rows, err := db.QueryContext(ctx, query, table)
 	if err != nil {
 		return nil, err
 	}
@@ -64,7 +125,9 @@ func tableColumns(ctx context.Context, db *sql.DB, table string) ([]ColumnMeta, 
 	var cols []ColumnMeta
 	for rows.Next() {
 		var c ColumnMeta
-		if err := rows.Scan(&c.Name, &c.DataType, &c.ColumnType, &c.Extra); err != nil {
+		if err := rows.Scan(&c.Name, &c.DataType, &c.ColumnType, &c.Extra,
+			&c.IsNullable, &c.ColumnDefault, &c.CharacterSetName, &c.CollationName,
+			&c.GenerationExpression); err != nil {
 			return nil, err
 		}
 		cols = append(cols, c)
@@ -142,10 +205,20 @@ func indexSignatures(idxs []IndexMeta) []string {
 	return out
 }
 
-// CompareTableStructure 比对源表与归档表的列定义（列名、完整类型、顺序）与索引。
+// CompareTableStructure 比对源表与归档表的列定义（列名、完整类型、顺序、列属性）与索引。
 // 条件模式允许复用已存在的归档表（为了中断续跑），但前提是它确实是源表的副本。
 // 若列名相同而类型不同，写入时数据库会静默转换，校验又按同一套转换规则比对，
 // 可能一路"通过"却已经改了值，所以在搬运前就要拦住。
+//
+// 列属性比较规则：
+//   - 是否可空：严格比较；
+//   - 默认值：保留字符串字面量大小写，'A' 与 'a' 判为不同；NULL 表示"无默认值"，
+//     两侧同时为 NULL 才相等，NULL 与字符串 'NULL' 判为不同；
+//   - 字符集 / 排序规则：仅对字符类型列比较，名称忽略大小写；非字符列两侧均为 NULL 视为相等；
+//   - 生成属性：只区分"虚拟生成列 / 存储生成列 / 普通列"，不整串比较 EXTRA；
+//   - 生成表达式：只清理首尾空白，不做语义改写。
+//
+// 报错时必须指出具体列名与两侧取值，不能只说"结构不一致"。
 func CompareTableStructure(srcTable, srcArchive string, src, dst []ColumnMeta, srcIdx, dstIdx []IndexMeta) error {
 	if len(src) != len(dst) {
 		return fmt.Errorf("归档表 %s 与源表 %s 列数不一致：源表 %d 列，归档表 %d 列；请换用与源表结构一致的归档表",
@@ -168,6 +241,9 @@ func CompareTableStructure(srcTable, srcArchive string, src, dst []ColumnMeta, s
 			return fmt.Errorf("列 %s 类型不一致：源表 %s，归档表 %s；类型不同会在写入时被静默转换，请换用与源表结构一致的归档表",
 				src[i].Name, srcType, dstType)
 		}
+		if err := compareColumnAttrs(srcArchive, src[i], dst[i]); err != nil {
+			return err
+		}
 	}
 	// 索引也要一致：归档表缺唯一索引时，依赖唯一键去重的写入行为不同；
 	// 多出唯一索引则可能让写入意外命中冲突。索引名跨表允许不同，只比唯一性与列序列。
@@ -177,6 +253,80 @@ func CompareTableStructure(srcTable, srcArchive string, src, dst []ColumnMeta, s
 			strings.Join(srcSigs, ", "), strings.Join(dstSigs, ", "))
 	}
 	return nil
+}
+
+// compareColumnAttrs 比对单列在类型之外的属性，错误信息必须带出列名与两侧取值。
+func compareColumnAttrs(srcArchive string, s, d ColumnMeta) error {
+	if !strings.EqualFold(s.IsNullable, d.IsNullable) {
+		return fmt.Errorf("列 %s 可空属性不一致：源表 %s，归档表 %s；请用 CREATE TABLE ... LIKE 重建归档表，或确认差异后人工调整",
+			s.Name, nullableLabel(s.IsNullable), nullableLabel(d.IsNullable))
+	}
+
+	// 默认值：NULL 表示无默认值；非 NULL 时保留大小写逐字比较。
+	if s.ColumnDefault.Valid != d.ColumnDefault.Valid || s.ColumnDefault.String != d.ColumnDefault.String {
+		return fmt.Errorf("列 %s 默认值不一致：源表 %s，归档表 %s；"+
+			"默认值表达式（如 CURRENT_TIMESTAMP）在不同 MySQL 版本下文本可能不同，"+
+			"请用 CREATE TABLE ... LIKE 重建归档表，或以书面记录确认差异后人工调整",
+			s.Name, defaultLabel(s.ColumnDefault), defaultLabel(d.ColumnDefault))
+	}
+
+	// 字符集与排序规则：仅对字符类型列比较；非字符列两侧均为 NULL，视为相等。
+	if isCharacterType(s.DataType) || isCharacterType(d.DataType) {
+		if !equalMetaName(s.CharacterSetName, d.CharacterSetName) {
+			return fmt.Errorf("列 %s 字符集不一致：源表 %s，归档表 %s；请用 CREATE TABLE ... LIKE 重建归档表",
+				s.Name, metaNameLabel(s.CharacterSetName), metaNameLabel(d.CharacterSetName))
+		}
+		if !equalMetaName(s.CollationName, d.CollationName) {
+			return fmt.Errorf("列 %s 排序规则不一致：源表 %s，归档表 %s；请用 CREATE TABLE ... LIKE 重建归档表",
+				s.Name, metaNameLabel(s.CollationName), metaNameLabel(d.CollationName))
+		}
+	}
+
+	// 生成属性只比种类，不整串比较 EXTRA。
+	if sk, dk := generatedKind(s.Extra), generatedKind(d.Extra); sk != dk {
+		return fmt.Errorf("列 %s 生成属性不一致：源表 %s，归档表 %s；请换用与源表结构一致的归档表",
+			s.Name, sk, dk)
+	}
+
+	// 生成表达式：只清理首尾空白，不做语义改写。
+	if se, de := strings.TrimSpace(s.GenerationExpression), strings.TrimSpace(d.GenerationExpression); se != de {
+		return fmt.Errorf("列 %s 生成表达式不一致：源表 %q，归档表 %q；"+
+			"表达式只做首尾空白清理，不做语义改写，请用 CREATE TABLE ... LIKE 重建归档表",
+			s.Name, se, de)
+	}
+	return nil
+}
+
+func nullableLabel(v string) string {
+	if v == "" {
+		return "（未知）"
+	}
+	return v
+}
+
+func defaultLabel(v sql.NullString) string {
+	if !v.Valid {
+		return "NULL（无默认值）"
+	}
+	return fmt.Sprintf("%q", v.String)
+}
+
+func metaNameLabel(v sql.NullString) string {
+	if !v.Valid {
+		return "NULL"
+	}
+	return v.String
+}
+
+// equalMetaName 比较字符集/排序规则名称：两侧均为 NULL 视为相等，名称忽略大小写。
+func equalMetaName(a, b sql.NullString) bool {
+	if a.Valid != b.Valid {
+		return false
+	}
+	if !a.Valid {
+		return true
+	}
+	return strings.EqualFold(a.String, b.String)
 }
 
 // primaryIndexColumns 取主键列序列（PRIMARY 索引）。探测不到时退回单列 keyCol。

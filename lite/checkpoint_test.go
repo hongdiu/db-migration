@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -208,5 +209,224 @@ func TestShouldSkipWhenPurged(t *testing.T) {
 	}
 	if ShouldSkipWhenPurged(&Checkpoint{Stage: "purging", Fingerprint: "fp"}, "fp") {
 		t.Fatal("删除进行中不应跳过")
+	}
+}
+
+// TestJudgeProgressStages 覆盖方案 3.2 的统一断点语义：
+// sample、gate、deep、verify、purge 必须对同一份进度文件给出同一套解释。
+func TestJudgeProgressStages(t *testing.T) {
+	const fp = "fp123"
+
+	t.Run("无进度文件从头校验", func(t *testing.T) {
+		v, err := JudgeProgress(nil, fp)
+		if err != nil || v.StartKey != 0 || v.Skip || v.Resuming {
+			t.Fatalf("无进度应从头校验: %+v err=%v", v, err)
+		}
+	})
+
+	t.Run("copied 不使用删除游标", func(t *testing.T) {
+		v, err := JudgeProgress(&Checkpoint{Fingerprint: fp, Stage: "copied", LastKey: 900}, fp)
+		if err != nil || v.StartKey != 0 || v.Skip || v.Resuming {
+			t.Fatalf("搬运阶段不应使用删除游标: %+v err=%v", v, err)
+		}
+	})
+
+	t.Run("copied 指纹不一致不阻断只读校验", func(t *testing.T) {
+		// 搬运不改动源表，没有删除游标可用，从 0 做只读校验是安全的。
+		v, err := JudgeProgress(&Checkpoint{Fingerprint: "old", Stage: "copied", LastKey: 900}, fp)
+		if err != nil || v.StartKey != 0 || v.Skip || v.Resuming {
+			t.Fatalf("copied 指纹不一致不应报错、也不应跳过: %+v err=%v", v, err)
+		}
+	})
+
+	t.Run("purging 指纹一致按游标续校验", func(t *testing.T) {
+		v, err := JudgeProgress(&Checkpoint{Fingerprint: fp, Stage: "purging", PurgeLastKey: 5000, PurgeDeleted: 100}, fp)
+		if err != nil {
+			t.Fatalf("指纹一致不应报错: %v", err)
+		}
+		if !v.Resuming || v.StartKey != 5000 || v.DeletedBefore != 100 || v.Skip {
+			t.Fatalf("purging 应沿用删除游标: %+v", v)
+		}
+	})
+
+	t.Run("purging 指纹不一致报错停止", func(t *testing.T) {
+		_, err := JudgeProgress(&Checkpoint{Fingerprint: "old", Stage: "purging", PurgeLastKey: 5000}, fp)
+		if err == nil {
+			t.Fatal("purging 指纹不一致必须报错，不能默认从头校验")
+		}
+		if !strings.Contains(err.Error(), "不一致") {
+			t.Fatalf("错误信息应说明指纹不一致: %v", err)
+		}
+	})
+
+	t.Run("purging 负值进度报错停止", func(t *testing.T) {
+		for _, bad := range []*Checkpoint{
+			{Fingerprint: fp, Stage: "purging", PurgeLastKey: -1},
+			{Fingerprint: fp, Stage: "purging", PurgeDeleted: -1},
+		} {
+			if _, err := JudgeProgress(bad, fp); err == nil {
+				t.Fatalf("负值进度必须报错，不猜测起点: %+v", bad)
+			}
+		}
+	})
+
+	t.Run("purged 指纹一致声明完成并跳过", func(t *testing.T) {
+		v, err := JudgeProgress(&Checkpoint{Fingerprint: fp, Stage: "purged"}, fp)
+		if err != nil || !v.Skip {
+			t.Fatalf("purged 指纹一致应跳过: %+v err=%v", v, err)
+		}
+	})
+
+	t.Run("purged 指纹不一致报错停止", func(t *testing.T) {
+		_, err := JudgeProgress(&Checkpoint{Fingerprint: "old", Stage: "purged"}, fp)
+		if err == nil {
+			t.Fatal("purged 指纹不一致必须报错，不能声明源表已无数据")
+		}
+		if !strings.Contains(err.Error(), "不能据此声明源表已无数据") {
+			t.Fatalf("错误信息应说明不能声明删除完成: %v", err)
+		}
+	})
+
+	t.Run("未知阶段按无删除进度处理", func(t *testing.T) {
+		v, err := JudgeProgress(&Checkpoint{Fingerprint: fp, Stage: "whatever", PurgeLastKey: 5000}, fp)
+		if err != nil || v.StartKey != 0 || v.Skip || v.Resuming {
+			t.Fatalf("未知阶段不猜语义，应从头校验: %+v err=%v", v, err)
+		}
+	})
+}
+
+// TestJudgePurgeProgressDelegatesToJudgeProgress 确认 purge 与只读校验共用同一套判定：
+// purged 指纹不一致时 purge 也必须报错，不能像以前那样从头再走一遍删除流程。
+func TestJudgePurgeProgressDelegatesToJudgeProgress(t *testing.T) {
+	const fp = "fp123"
+
+	p, err := JudgePurgeProgress(&Checkpoint{Fingerprint: fp, Stage: "purging", PurgeLastKey: 5000, PurgeDeleted: 100}, fp)
+	if err != nil || !p.Resuming || p.StartKey != 5000 || p.DeletedBefore != 100 {
+		t.Fatalf("删除中断应可续跑: %+v err=%v", p, err)
+	}
+	if _, err := JudgePurgeProgress(&Checkpoint{Fingerprint: "old", Stage: "purged"}, fp); err == nil {
+		t.Fatal("purged 指纹不一致时 purge 也应报错，不能从头重删")
+	}
+	if _, err := JudgePurgeProgress(&Checkpoint{Fingerprint: fp, Stage: "purged"}, fp); err != nil {
+		t.Fatalf("purged 指纹一致应由调用方按跳过处理: %v", err)
+	}
+}
+
+// TestJudgePendingStage 覆盖"未确认删除批次"的阶段合法性：
+// 删除意图只在 purging 阶段产生，其他阶段带着 pending 字段属进度文件异常，必须报错停下。
+func TestJudgePendingStage(t *testing.T) {
+	// 没有进度、没有未确认批次：都不算异常。
+	if err := JudgePendingStage(nil); err != nil {
+		t.Fatalf("无进度文件不应报错: %v", err)
+	}
+	if err := JudgePendingStage(&Checkpoint{Stage: "purging", PurgeLastKey: 100}); err != nil {
+		t.Fatalf("没有未确认批次不应报错: %v", err)
+	}
+	// purging 阶段带意图：合法。
+	ok := &Checkpoint{
+		Stage: "purging", PurgeLastKey: 100, PurgeDeleted: 50,
+		PurgePendingFrom: 100, PurgePendingTo: 200, PurgePendingRows: 30,
+	}
+	if err := JudgePendingStage(ok); err != nil {
+		t.Fatalf("purging 阶段带未确认批次应放行: %v", err)
+	}
+	// 其他阶段带意图：报错，且错误信息要带出阶段、区间与行数，便于人工核对。
+	for _, stage := range []string{"copied", "purged", "", "unknown"} {
+		bad := &Checkpoint{
+			Stage: stage, PurgeLastKey: 100, PurgeDeleted: 50,
+			PurgePendingFrom: 100, PurgePendingTo: 200, PurgePendingRows: 30,
+		}
+		err := JudgePendingStage(bad)
+		if err == nil {
+			t.Fatalf("阶段 %q 带着未确认删除批次应报错停下", stage)
+		}
+		for _, want := range []string{"purging", "(100, 200]", "30 行"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("阶段 %q 的错误信息应包含 %q，得到 %v", stage, want, err)
+			}
+		}
+	}
+}
+
+// TestResolveVerifyStartRejectsPendingOutsidePurging 确认未确认删除批次只在 purging 阶段恢复：
+// 非 purging 阶段带着意图字段属进度文件异常，必须报错停下交人工核对，
+// 既不能当作不存在直接跳过（会让校验起点压在已删区间上），也不得去查库核对
+// （此处 db 为 nil，一旦查库立即 panic）。
+func TestResolveVerifyStartRejectsPendingOutsidePurging(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &Config{Checkpoint: CheckpointCfg{Dir: dir}}
+	tcfg := &TableCfg{Name: "orders", Mode: ModeConditional, ArchiveTable: "orders_archive", Condition: "id>0"}
+
+	cp := &Checkpoint{
+		Fingerprint: ConfigFingerprint(*tcfg), Stage: "copied", LastKey: 900,
+		PurgePendingFrom: 100, PurgePendingTo: 200, PurgePendingRows: 30,
+	}
+	if err := SaveCheckpoint(dir, tcfg.Name, cp); err != nil {
+		t.Fatalf("写进度失败: %v", err)
+	}
+	v, err := resolveVerifyStart(context.Background(), nil, cfg, tcfg, "id")
+	if err == nil {
+		t.Fatalf("copied 阶段带着未确认删除批次应报错停下，得到 %+v", v)
+	}
+	if !strings.Contains(err.Error(), "阶段为 copied") {
+		t.Fatalf("错误信息应点明异常阶段: %v", err)
+	}
+}
+
+// TestPendingRecoveryNotice 覆盖未确认批次的恢复提示：
+// 只读校验命令复用同一套恢复判定但不写进度文件，文案不得让人以为进度已被改写。
+func TestPendingRecoveryNotice(t *testing.T) {
+	cp := &Checkpoint{
+		Stage: "purging", PurgeLastKey: 100, PurgeDeleted: 50,
+		PurgePendingFrom: 100, PurgePendingTo: 200, PurgePendingRows: 30,
+	}
+	applied := PurgeRecovery{HasPending: true, Applied: true, StartKey: 200, Deleted: 80}
+
+	// purge：恢复结果会被后续落盘真正写回，保留"进度推进"口径。
+	purgeNotice := PendingRecoveryNotice("orders", cp, applied, true)
+	if !strings.Contains(purgeNotice, "进度推进到主键 200") {
+		t.Fatalf("purge 落盘场景应说明进度推进: %s", purgeNotice)
+	}
+
+	// 只读校验：不落盘，必须明说，且不得出现"进度推进"这类已持久化的说法。
+	readOnly := PendingRecoveryNotice("orders", cp, applied, false)
+	if strings.Contains(readOnly, "进度推进") {
+		t.Fatalf("只读校验不得打印像已持久化的文案: %s", readOnly)
+	}
+	for _, want := range []string{"orders", "(100, 200]", "30 行", "跳过主键 200", "不修改进度文件"} {
+		if !strings.Contains(readOnly, want) {
+			t.Fatalf("只读提示应包含 %q，得到 %s", want, readOnly)
+		}
+	}
+
+	// 未生效：两种调用方文案一致，都说明按原进度继续。
+	notApplied := PurgeRecovery{HasPending: true, Applied: false}
+	for _, persist := range []bool{true, false} {
+		got := PendingRecoveryNotice("orders", cp, notApplied, persist)
+		if !strings.Contains(got, "未生效") || !strings.Contains(got, "按原进度继续") {
+			t.Fatalf("persist=%v 的未生效文案不对: %s", persist, got)
+		}
+	}
+
+	// 没有未确认批次：不产生任何提示。
+	if got := PendingRecoveryNotice("orders", &Checkpoint{Stage: "purging"}, PurgeRecovery{}, true); got != "" {
+		t.Fatalf("无未确认批次时不应有提示: %s", got)
+	}
+	if got := PendingRecoveryNotice("orders", nil, applied, true); got != "" {
+		t.Fatalf("无进度文件时不应有提示: %s", got)
+	}
+}
+
+// TestPurgeDoneNoticeDoesNotSuggestRedo 确认"删除已完成"的提示不再建议删除进度文件重来：
+// 已删除的数据不会回到源表，那样建议会让人把两侧永久对不上。
+func TestPurgeDoneNoticeDoesNotSuggestRedo(t *testing.T) {
+	notice := PurgeDoneNotice("orders", "抽样")
+	if strings.Contains(notice, "请删除进度文件") || strings.Contains(notice, "删除进度文件重来") {
+		t.Fatalf("提示不得再建议删除进度文件重来: %s", notice)
+	}
+	for _, want := range []string{"orders", "抽样无需再跑", "已删除的数据不会回到源表", "发起新的迁移任务"} {
+		if !strings.Contains(notice, want) {
+			t.Fatalf("提示应包含 %q，得到 %s", want, notice)
+		}
 	}
 }

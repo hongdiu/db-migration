@@ -78,6 +78,11 @@ func nextRow(c RowCursor) (KeyedRow, bool, error) {
 // 截断只限制明细条数；"是否存在差异"的结论由第一条差异即可确定，不受影响。
 const DeepDiffMax = 10000
 
+// rowCompareFunc 是单行逐字段比对函数的签名。
+// 抽样口径（带容差）与全量取证口径（零容差）只在浮点阈值上不同，归并逻辑完全一致，
+// 所以归并函数接收比对函数而不是自己写死容差。
+type rowCompareFunc func(key int64, columns []string, kinds map[string]NumericKind, srcRow, dstRow map[string]NumericValue) []RowDiff
+
 // MergeCompareRows 归并比对两条按主键升序的游标，差异明细最多保留 DeepDiffMax 条。
 // 两侧主键相同则逐字段比（复用抽样口径 CompareSampledRow）；
 // 一侧多出的主键报整行缺失；另一侧耗尽后剩余行全部报缺失。
@@ -86,9 +91,24 @@ func MergeCompareRows(src, dst RowCursor, columns []string, kinds map[string]Num
 	return diffs, err
 }
 
-// MergeCompareRowsCapped 是带差异明细上限的归并比对。
+// MergeCompareRowsCapped 是带差异明细上限的归并比对，使用抽样口径（带配置容差）。
 // truncated 为 true 表示差异触及上限，后续差异不再写入明细；两侧游标仍会完整走完。
 func MergeCompareRowsCapped(src, dst RowCursor, columns []string, kinds map[string]NumericKind, tols Tolerances, maxDiffs int) ([]DeepDiff, bool, error) {
+	compare := func(key int64, cols []string, k map[string]NumericKind, s, d map[string]NumericValue) []RowDiff {
+		return CompareSampledRow(key, cols, k, s, d, tols)
+	}
+	return mergeCompareRows(src, dst, columns, kinds, compare, maxDiffs)
+}
+
+// MergeCompareRowsExact 是全量取证专用的零容差归并比对。
+// deep 的定位是"全量逐字段精确取证"：浮点列也不使用配置容差，
+// 否则配置里调大的容差会让真实差异被放过。归并逻辑与 MergeCompareRows 完全一致。
+func MergeCompareRowsExact(src, dst RowCursor, columns []string, kinds map[string]NumericKind) ([]DeepDiff, bool, error) {
+	return mergeCompareRows(src, dst, columns, kinds, CompareExactRow, DeepDiffMax)
+}
+
+// mergeCompareRows 是归并比对的主体，compare 决定单行用哪套浮点口径。
+func mergeCompareRows(src, dst RowCursor, columns []string, kinds map[string]NumericKind, compare rowCompareFunc, maxDiffs int) ([]DeepDiff, bool, error) {
 	if maxDiffs <= 0 {
 		maxDiffs = DeepDiffMax
 	}
@@ -114,7 +134,7 @@ func MergeCompareRowsCapped(src, dst RowCursor, columns []string, kinds map[stri
 	for sOK && dOK {
 		switch {
 		case sRow.Key == dRow.Key:
-			rowDiffs := CompareSampledRow(sRow.Key, columns, kinds, sRow.Cols, dRow.Cols, tols)
+			rowDiffs := compare(sRow.Key, columns, kinds, sRow.Cols, dRow.Cols)
 			for _, d := range rowDiffs {
 				addDiff(deepDiffFromRowDiff(d))
 			}
@@ -233,7 +253,8 @@ func RunDeepBlock(ctx context.Context, db *sql.DB, t *TableCfg, keyCol string, c
 
 	srcCursor := &sqlRowCursor{rows: srcRows, columns: append([]string{keyCol}, columns...)}
 	arcCursor := &sqlRowCursor{rows: arcRows, columns: append([]string{keyCol}, columns...)}
-	return MergeCompareRowsCapped(srcCursor, arcCursor, columns, kinds, t.Verify.Tolerances(), DeepDiffMax)
+	// 全量取证用零容差口径：浮点列也不读取配置容差，与"逐字段精确取证"的定位一致。
+	return MergeCompareRowsExact(srcCursor, arcCursor, columns, kinds)
 }
 
 // appendCappedDiffs 把单块比对结果并入汇总，明细总量不超过 DeepDiffMax。
@@ -276,17 +297,17 @@ func RunDeep(ctx context.Context, db *sql.DB, t *TableCfg, startKey, parallel in
 		return nil, err
 	}
 
-	var lo, hi sql.NullInt64
-	rangeSQL := fmt.Sprintf("SELECT MIN(%s), MAX(%s) FROM %s%s", qIdent(keyCol), qIdent(keyCol), qIdent(t.ArchiveTable), sampleWhere(BuildSampleWhereByKey(keyCol, startKey)))
-	if err := db.QueryRowContext(ctx, rangeSQL).Scan(&lo, &hi); err != nil {
-		return nil, fmt.Errorf("读取归档表主键范围失败: %w", err)
+	// 比对范围由源表与归档表共同确定，理由同 RunGate：只按归档表划范围会漏掉源表独有数据。
+	kr, err := EffectiveKeyRange(ctx, db, t, keyCol, startKey)
+	if err != nil {
+		return nil, err
 	}
 	out := &DeepOutcome{}
-	if !lo.Valid || !hi.Valid {
+	if !kr.Valid {
 		return out, nil
 	}
-	blockSize := FitBlockSize(lo.Int64, hi.Int64, t.Verify.BlockSize, t.Verify.BlockCountMax)
-	blocks := MakeBlocks(lo.Int64, hi.Int64, blockSize)
+	blockSize := FitBlockSize(kr.Lo, kr.Hi, t.Verify.BlockSize, t.Verify.BlockCountMax)
+	blocks := MakeBlocks(kr.Lo, kr.Hi, blockSize)
 	out.Blocks = len(blocks)
 
 	started := time.Now()
@@ -395,7 +416,7 @@ func DoDeep(ctx context.Context, db *sql.DB, cfg *Config, t *TableCfg) error {
 	if err != nil {
 		return err
 	}
-	startKey, skip, err := gateStartKey(ctx, db, cfg, t, keyCol)
+	startKey, skip, err := gateStartKey(ctx, db, cfg, t, keyCol, "全量取证")
 	if err != nil {
 		return err
 	}

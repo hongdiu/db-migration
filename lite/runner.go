@@ -128,20 +128,26 @@ func RunVerifyRange(ctx context.Context, db *sql.DB, t *TableCfg, startKey, seed
 		}
 	}
 
-	// 4. 主键分块计数：用归档表的主键区间切块，逐块比对，定位差异落在哪一段。
-	// 续跑时只取尚未删除的区间作为边界，跳过已删部分。
-	var lo, hi sql.NullInt64
-	rangeSQL := fmt.Sprintf("SELECT MIN(%s), MAX(%s) FROM %s%s", qIdent(keyCol), qIdent(keyCol), qIdent(t.ArchiveTable), sampleWhere(archiveCond))
-	if err := db.QueryRowContext(ctx, rangeSQL).Scan(&lo, &hi); err != nil {
-		return nil, fmt.Errorf("读取归档表主键范围失败: %w", err)
+	// 4. 主键分块计数：按"两侧有效范围并集"切块，逐块比对，定位差异落在哪一段。
+	// 分块边界与 gate/deep 用同一套判定（见 keyrange.go）：只按归档表划范围会漏掉
+	// 落在归档范围之外的源表数据，归档表为空时更会零分块直接通过。
+	//
+	// 块内两侧的过滤条件刻意不对称（方案 4.3.2）：
+	//   - 归档表叠加 archiveCond（主键 > startKey）。已删除的数据仍留在归档表里，不排除就会误报。
+	//   - 源表只带迁移条件，不叠加 startKey。源表若有 <= startKey 的残留命中行（删除不完整、
+	//     外部回写），不加过滤才能把残留暴露出来；块边界本身已大于 startKey，
+	//     残留行由"记录数"和聚合项负责暴露，不会被这里的分块掩盖。
+	kr, err := EffectiveKeyRange(ctx, db, t, keyCol, startKey)
+	if err != nil {
+		return nil, err
 	}
-	if lo.Valid && hi.Valid {
-		blockSize := FitBlockSize(lo.Int64, hi.Int64, t.Verify.BlockSize, t.Verify.BlockCountMax)
+	if kr.Valid {
+		blockSize := FitBlockSize(kr.Lo, kr.Hi, t.Verify.BlockSize, t.Verify.BlockCountMax)
 		if blockSize != t.Verify.BlockSize {
 			fmt.Printf("表 %s 主键跨度较大，分块大小由 %d 放大到 %d（分块数上限 %d），差异定位精度相应变粗。\n",
 				t.Name, t.Verify.BlockSize, blockSize, t.Verify.BlockCountMax)
 		}
-		for _, block := range MakeBlocks(lo.Int64, hi.Int64, blockSize) {
+		for _, block := range MakeBlocks(kr.Lo, kr.Hi, blockSize) {
 			sc, err := countRowsInBlock(ctx, db, t.Name, keyCol, t.Condition, block)
 			if err != nil {
 				return nil, err
@@ -176,7 +182,7 @@ func RunVerifyRange(ctx context.Context, db *sql.DB, t *TableCfg, startKey, seed
 			verdict.Round = r + 1
 			cr := CheckResult{Label: fmt.Sprintf("抽样第%d轮逐字段比对（%d行）", verdict.Round, verdict.Sampled), Pass: verdict.Pass}
 			if verdict.Pass {
-				cr.Detail = fmt.Sprintf("%d 行所有可比对列一致（生成列除外）", verdict.Sampled)
+				cr.Detail = fmt.Sprintf("%d 行所有列逐字段一致（含生成列）", verdict.Sampled)
 			} else {
 				cr.Detail = fmt.Sprintf("%d 行中发现 %d 处差异", verdict.Sampled, len(verdict.Diffs))
 				cr.Detail += formatSampleDiffs(verdict.Diffs)
@@ -204,28 +210,16 @@ func DoSample(ctx context.Context, db *sql.DB, cfg *Config, t *TableCfg, seed in
 
 	// 部分 purge 之后，已删的那批主键只留在归档表里。照旧从整个归档表抽，
 	// 会抽到源表已不存在的主键，回读时被误报成"列缺失"。按删除断点限定抽样范围。
-	cp, err := LoadCheckpoint(cfg.Checkpoint.Dir, t.Name)
+	// 阶段/指纹/内容判定统一走 resolveVerifyStart，与 gate、deep、verify、purge 保持一致。
+	verdict, err := resolveVerifyStart(ctx, db, cfg, t, keyCol)
 	if err != nil {
 		return err
 	}
-	if ShouldSkipWhenPurged(cp, ConfigFingerprint(*t)) {
-		fmt.Printf("表 %s 的删除已按当前配置完成（进度指纹一致），无需再抽样；如需重做请删除进度文件。\n", t.Name)
+	if verdict.Skip {
+		fmt.Print(PurgeDoneNotice(t.Name, "抽样"))
 		return nil
 	}
-	startKey := int64(0)
-	if cp != nil && cp.Stage == "purging" {
-		startKey = cp.PurgeLastKey
-	}
-	// 未确认的删除意图要先核对再定抽样起点：上次 purge 可能死在 DELETE 已提交、
-	// 确认落盘之前，这批主键已从源表删除，但进度还停在这批之前。
-	// 不恢复的话抽样范围会覆盖这批主键，抽中就会误报"主键在源表中不存在"。
-	if cp != nil && cp.PurgePendingRows > 0 {
-		rec, err := recoverPendingPurgeBatch(ctx, db, t, keyCol, cp)
-		if err != nil {
-			return err
-		}
-		startKey = SampleStartKeyWithPending(cp, *rec, startKey)
-	}
+	startKey := verdict.StartKey
 	archiveCond := BuildSampleWhereByKey(keyCol, startKey)
 	if startKey > 0 {
 		fmt.Printf("表 %s 已有删除进度，本次只对主键大于 %d 的部分抽样，避免抽到已删行。\n", t.Name, startKey)
@@ -255,7 +249,7 @@ func DoSample(ctx context.Context, db *sql.DB, cfg *Config, t *TableCfg, seed in
 		verdict.Round = r + 1
 		cr := CheckResult{Label: fmt.Sprintf("抽样第%d轮逐字段比对（%d行）", verdict.Round, verdict.Sampled), Pass: verdict.Pass}
 		if verdict.Pass {
-			cr.Detail = fmt.Sprintf("%d 行所有可比对列一致（生成列除外）", verdict.Sampled)
+			cr.Detail = fmt.Sprintf("%d 行所有列逐字段一致（含生成列）", verdict.Sampled)
 		} else {
 			cr.Detail = fmt.Sprintf("%d 行中发现 %d 处差异", verdict.Sampled, len(verdict.Diffs))
 			cr.Detail += formatSampleDiffs(verdict.Diffs)
@@ -307,9 +301,32 @@ func verifyConclusion(table string, checkedItems, numericFields int, sampleEnabl
 	return fmt.Sprintf("表 %s 校验全部通过（%d 项）。", table, checkedItems)
 }
 
-// DoVerify 执行校验动作：跑校验 + 出复查 SQL（文件 + 控制台）。
+// DoVerify 执行校验动作：解析删除断点 + 跑校验 + 出复查 SQL（文件 + 控制台）。
+//
+// 删除中断后必须按断点校验：归档表里留着已删除的前段数据，源表已经没有了，
+// 固定从主键 0 开始会把已删数据整批误报成"归档独有"。
+// 删除已完成且指纹一致时直接跳过，不能拿完整归档表去比空源表。
 func DoVerify(ctx context.Context, db *sql.DB, cfg *Config, t *TableCfg, seed int64) error {
-	outcome, err := RunVerify(ctx, db, t, seed)
+	pk, err := probePrimaryKey(ctx, db, t.Name)
+	if err != nil {
+		return err
+	}
+	keyCol, err := judgePrimaryKeyUsable(t.KeyColumn, pk)
+	if err != nil {
+		return err
+	}
+	verdict, err := resolveVerifyStart(ctx, db, cfg, t, keyCol)
+	if err != nil {
+		return err
+	}
+	if verdict.Skip {
+		fmt.Print(PurgeDoneNotice(t.Name, "校验"))
+		return nil
+	}
+	if verdict.StartKey > 0 {
+		fmt.Printf("表 %s 已有删除进度，校验只对主键大于 %d 的部分比对，已删除的前段不参与。\n", t.Name, verdict.StartKey)
+	}
+	outcome, err := RunVerifyRange(ctx, db, t, verdict.StartKey, seed)
 	if err != nil {
 		return err
 	}
@@ -391,10 +408,56 @@ func buildPurgeFailureReviewSQL(t *TableCfg, outcome *VerifyOutcome) string {
 		outcome.Seed, t.Verify.Tolerances())
 }
 
+// PurgeDoneNotice 生成"删除已完成"的统一提示。
+// 删除已经执行过，不能再建议"删除进度文件重来"：已删除的数据不会回到源表，
+// 重做只会让两侧永久对不上。sample、gate、deep、verify、purge 共用这一段说明。
+func PurgeDoneNotice(table, action string) string {
+	return fmt.Sprintf("表 %s 的删除已按当前配置完成（进度指纹一致），%s无需再跑。"+
+		"已删除的数据不会回到源表，删除进度文件重做没有意义；"+
+		"如确需重新归档，请评估后发起新的迁移任务。\n", table, action)
+}
+
+// resolveVerifyStart 解析只读校验命令（sample/gate/deep/verify）的删除断点。
+// 读取进度 → 统一阶段/指纹/内容判定 → purging 阶段恢复未确认删除批次。
+//
+// 全程不修改删除进度：进度落盘仍由 purge 与既有恢复逻辑负责，校验命令只读。
+// 未确认批次只在 purging 阶段恢复：只有该阶段才可能存在"已发起、尚未确认"的删除意图。
+func resolveVerifyStart(ctx context.Context, db *sql.DB, cfg *Config, t *TableCfg, keyCol string) (ProgressVerdict, error) {
+	cp, err := LoadCheckpoint(cfg.Checkpoint.Dir, t.Name)
+	if err != nil {
+		return ProgressVerdict{}, err
+	}
+	verdict, err := JudgeProgress(cp, ConfigFingerprint(*t))
+	if err != nil {
+		return ProgressVerdict{}, fmt.Errorf("表 %s: %w", t.Name, err)
+	}
+	// 未确认删除批次只在 purging 阶段恢复；其他阶段带着 pending 字段属进度文件异常，
+	// 与 RunPurge 共用 JudgePendingStage 停下交人工核对，不当作不存在跳过。
+	if err := JudgePendingStage(cp); err != nil {
+		return ProgressVerdict{}, fmt.Errorf("表 %s: %w", t.Name, err)
+	}
+	if cp == nil || verdict.Skip || cp.PurgePendingRows <= 0 {
+		return verdict, nil
+	}
+	// 上次 purge 可能死在 DELETE 已提交、确认落盘之前：这批主键已从源表删除，
+	// 进度却还停在这批之前。不恢复的话校验起点会覆盖这批主键，抽中/比到就会误报。
+	rec, err := recoverPendingPurgeBatch(ctx, db, t, keyCol, cp)
+	if err != nil {
+		return ProgressVerdict{}, err
+	}
+	// 只读校验：恢复结果只用于推算本次起点，不写进度文件，文案必须如实说明。
+	fmt.Print(PendingRecoveryNotice(t.Name, cp, *rec, false))
+	verdict.StartKey = SampleStartKeyWithPending(cp, *rec, verdict.StartKey)
+	return verdict, nil
+}
+
 // recoverPendingPurgeBatch 查源表核对上次"已发起、尚未确认"的删除批次是否已生效。
-// purge 续删与 sample 限定抽样范围都走这里，保证两处对同一份进度文件的判定一致：
+// purge 续删与只读校验都走这里，保证两处对同一份进度文件的判定一致：
 // 剩余 0 行判定为已删，剩余等于计划行数判定为未删，其他停下交人工。
 // 没有未确认批次时调用方不会进入本函数（由 PurgePendingRows > 0 把门）。
+//
+// 只做查询与判定，不打印：两个调用方的后续动作不同（purge 会把恢复结果写回进度文件，
+// 只读校验不会），提示文案由调用方通过 PendingRecoveryNotice 各自给出。
 func recoverPendingPurgeBatch(ctx context.Context, db *sql.DB, t *TableCfg, keyCol string, cp *Checkpoint) (*PurgeRecovery, error) {
 	remaining, err := countRowsInKeyRange(ctx, db, t.Name, keyCol, t.Condition, cp.PurgePendingFrom, cp.PurgePendingTo)
 	if err != nil {
@@ -404,14 +467,28 @@ func recoverPendingPurgeBatch(ctx context.Context, db *sql.DB, t *TableCfg, keyC
 	if err != nil {
 		return nil, err
 	}
-	if rec.Applied {
-		fmt.Printf("表 %s 上次删除的批次（主键 (%d, %d]，%d 行）已确认生效，进度推进到主键 %d。\n",
-			t.Name, cp.PurgePendingFrom, cp.PurgePendingTo, cp.PurgePendingRows, rec.StartKey)
-	} else {
-		fmt.Printf("表 %s 上次删除的批次（主键 (%d, %d]）未生效，按原进度继续。\n",
-			t.Name, cp.PurgePendingFrom, cp.PurgePendingTo)
-	}
 	return &rec, nil
+}
+
+// PendingRecoveryNotice 生成未确认删除批次的恢复提示。
+//
+// persist 必须如实反映后续动作：只读校验命令（sample/gate/deep/verify）复用同一套恢复判定，
+// 但全程不写进度文件，打印"进度推进到主键 X"会让人误以为进度文件已被改写。
+// 纯函数，便于把"落盘 / 不落盘"两套文案逐条测到。
+func PendingRecoveryNotice(table string, cp *Checkpoint, rec PurgeRecovery, persist bool) string {
+	if cp == nil || !rec.HasPending {
+		return ""
+	}
+	rangeText := fmt.Sprintf("主键 (%d, %d]", cp.PurgePendingFrom, cp.PurgePendingTo)
+	if !rec.Applied {
+		return fmt.Sprintf("表 %s 上次删除的批次（%s）未生效，按原进度继续。\n", table, rangeText)
+	}
+	if persist {
+		return fmt.Sprintf("表 %s 上次删除的批次（%s，%d 行）已确认生效，进度推进到主键 %d。\n",
+			table, rangeText, cp.PurgePendingRows, rec.StartKey)
+	}
+	return fmt.Sprintf("表 %s 上次删除的批次（%s，%d 行）已确认生效：本次校验起点跳过主键 %d（校验命令只读，不修改进度文件）。\n",
+		table, rangeText, cp.PurgePendingRows, rec.StartKey)
 }
 
 // RunPurge 执行删除动作：强制先校验，全部通过才按已校验主键清单分批删。
@@ -430,9 +507,20 @@ func RunPurge(ctx context.Context, db *sql.DB, cfg *Config, t *TableCfg, seed in
 	if err != nil {
 		return err
 	}
+	// 阶段/指纹/内容判定统一走 JudgeProgress：与只读校验命令共用同一套解释，
+	// 避免 purge 与 sample/gate/deep/verify 对同一份进度文件给出两套结论。
+	verdict, err := JudgeProgress(cp, fingerprint)
+	if err != nil {
+		return fmt.Errorf("表 %s: %w", t.Name, err)
+	}
+	// 未确认删除批次只可能出现在 purging 阶段；其他阶段带着 pending 字段属进度文件异常，
+	// 与只读校验命令共用 JudgePendingStage 停下交人工核对，不当作不存在跳过。
+	if err := JudgePendingStage(cp); err != nil {
+		return fmt.Errorf("表 %s: %w", t.Name, err)
+	}
 	// 已完成的表先返回：否则抽样被关掉时，重跑一张早就删完的表会先撞上抽样门禁并报错。
-	if ShouldSkipWhenPurged(cp, fingerprint) {
-		fmt.Printf("表 %s 的删除已按当前配置完成（进度指纹一致），跳过；如需重做请删除进度文件。\n", t.Name)
+	if verdict.Skip {
+		fmt.Print(PurgeDoneNotice(t.Name, "删除"))
 		return nil
 	}
 	// 生产预检门禁：对照《生产执行检查清单》的一票否决条目，代码能核对的自动查库判定，
@@ -475,11 +563,14 @@ func RunPurge(ctx context.Context, db *sql.DB, cfg *Config, t *TableCfg, seed in
 	}
 
 	// 恢复"已发起但未确认"的批次：按源表在该区间还剩多少行判断删除是否已生效。
+	// 阶段合法性已由前面的 JudgePendingStage 把门：能走到这里说明阶段一定是 purging。
+	// 恢复结果会被后续的进度落盘真正写回，因此提示按"已落盘"口径给出。
 	if cp != nil && cp.PurgePendingRows > 0 {
 		rec, err := recoverPendingPurgeBatch(ctx, db, t, keyCol, cp)
 		if err != nil {
 			return err
 		}
+		fmt.Print(PendingRecoveryNotice(t.Name, cp, *rec, true))
 		if rec.Applied {
 			startKey, deletedSoFar = rec.StartKey, rec.Deleted
 		}

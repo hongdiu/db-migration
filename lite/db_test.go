@@ -1,6 +1,7 @@
 package main
 
 import (
+	"database/sql"
 	"strings"
 	"testing"
 )
@@ -205,5 +206,241 @@ func TestIsGeneratedColumn(t *testing.T) {
 func TestQIdent(t *testing.T) {
 	if qIdent("orders") != "`orders`" {
 		t.Fatalf("反引号包裹失败: %s", qIdent("orders"))
+	}
+}
+
+// structCol 构造一个列元数据，属性可按需覆盖。
+func structCol(name, dataType string) ColumnMeta {
+	return ColumnMeta{Name: name, DataType: dataType, ColumnType: dataType}
+}
+
+// TestCompareTableStructureColumnAttrs 覆盖方案 4.4.1 的列属性收紧规则：
+// 可空、默认值、字符集、排序规则、生成属性种类、生成表达式。
+func TestCompareTableStructureColumnAttrs(t *testing.T) {
+	// 基线：两侧完全一致必须通过。
+	base := func() []ColumnMeta {
+		return []ColumnMeta{
+			{Name: "id", DataType: "bigint", ColumnType: "bigint", IsNullable: "NO"},
+			{Name: "amount", DataType: "decimal", ColumnType: "decimal(18,2)", IsNullable: "NO",
+				ColumnDefault: sql.NullString{String: "0.00", Valid: true}},
+			{Name: "note", DataType: "varchar", ColumnType: "varchar(255)", IsNullable: "YES",
+				CharacterSetName: sql.NullString{String: "utf8mb4", Valid: true},
+				CollationName:    sql.NullString{String: "utf8mb4_0900_ai_ci", Valid: true}},
+			{Name: "calc", DataType: "int", ColumnType: "int", IsNullable: "YES",
+				Extra: "VIRTUAL GENERATED", GenerationExpression: "amount * 2"},
+		}
+	}
+	if err := CompareTableStructure("orders", "orders_arc", base(), base(), nil, nil); err != nil {
+		t.Fatalf("结构完全一致应通过: %v", err)
+	}
+
+	cases := []struct {
+		name    string
+		mutate  func([]ColumnMeta)
+		wantSub string
+	}{
+		{
+			name:    "可空属性不同",
+			mutate:  func(c []ColumnMeta) { c[0].IsNullable = "YES" },
+			wantSub: "可空属性不一致",
+		},
+		{
+			name:    "默认值不同",
+			mutate:  func(c []ColumnMeta) { c[1].ColumnDefault = sql.NullString{String: "1.00", Valid: true} },
+			wantSub: "默认值不一致",
+		},
+		{
+			name:    "默认值大小写不同",
+			mutate:  func(c []ColumnMeta) { c[1].ColumnDefault = sql.NullString{String: "0.0O", Valid: true} },
+			wantSub: "默认值不一致",
+		},
+		{
+			name:    "一侧无默认值一侧有",
+			mutate:  func(c []ColumnMeta) { c[1].ColumnDefault = sql.NullString{} },
+			wantSub: "默认值不一致",
+		},
+		{
+			name:    "字符集不同",
+			mutate:  func(c []ColumnMeta) { c[2].CharacterSetName = sql.NullString{String: "latin1", Valid: true} },
+			wantSub: "字符集不一致",
+		},
+		{
+			name:    "排序规则不同",
+			mutate:  func(c []ColumnMeta) { c[2].CollationName = sql.NullString{String: "utf8mb4_bin", Valid: true} },
+			wantSub: "排序规则不一致",
+		},
+		{
+			name:    "生成属性不同",
+			mutate:  func(c []ColumnMeta) { c[3].Extra = "" },
+			wantSub: "生成属性不一致",
+		},
+		{
+			name:    "生成属性种类不同",
+			mutate:  func(c []ColumnMeta) { c[3].Extra = "STORED GENERATED" },
+			wantSub: "生成属性不一致",
+		},
+		{
+			name:    "生成表达式不同",
+			mutate:  func(c []ColumnMeta) { c[3].GenerationExpression = "amount * 3" },
+			wantSub: "生成表达式不一致",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := base()
+			tc.mutate(dst)
+			err := CompareTableStructure("orders", "orders_arc", base(), dst, nil, nil)
+			if err == nil {
+				t.Fatalf("%s 应被拒绝", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("错误应说明 %q，得到 %v", tc.wantSub, err)
+			}
+		})
+	}
+}
+
+// TestCompareTableStructureDefaultNullHandling 覆盖默认值的 NULL 语义：
+// 两侧均无默认值通过；NULL 与字符串 'NULL' 必须判为不同。
+func TestCompareTableStructureDefaultNullHandling(t *testing.T) {
+	noDefault := []ColumnMeta{{Name: "note", DataType: "varchar", ColumnType: "varchar(10)"}}
+	if err := CompareTableStructure("a", "ah", noDefault, noDefault, nil, nil); err != nil {
+		t.Fatalf("两侧均无默认值应通过: %v", err)
+	}
+	strNull := []ColumnMeta{{Name: "note", DataType: "varchar", ColumnType: "varchar(10)",
+		ColumnDefault: sql.NullString{String: "NULL", Valid: true}}}
+	err := CompareTableStructure("a", "ah", noDefault, strNull, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "默认值不一致") {
+		t.Fatalf("无默认值与默认字符串 NULL 应判为差异，得到 %v", err)
+	}
+}
+
+// TestCompareTableStructureDefaultExpressionText 覆盖默认值表达式的文本差异：
+// CURRENT_TIMESTAMP 与 CURRENT_TIMESTAMP() 在不同 MySQL 版本或不同规范化规则下文本可能不同。
+// 工具不做语义改写：按字面判为不一致并指向人工处置，不静默放行。
+func TestCompareTableStructureDefaultExpressionText(t *testing.T) {
+	src := []ColumnMeta{{Name: "ts", DataType: "timestamp", ColumnType: "timestamp",
+		ColumnDefault: sql.NullString{String: "CURRENT_TIMESTAMP", Valid: true}}}
+	dst := []ColumnMeta{{Name: "ts", DataType: "timestamp", ColumnType: "timestamp",
+		ColumnDefault: sql.NullString{String: "CURRENT_TIMESTAMP()", Valid: true}}}
+
+	err := CompareTableStructure("a", "ah", src, dst, nil, nil)
+	if err == nil {
+		t.Fatal("默认值表达式文本不同应拒绝，不做语义改写")
+	}
+	for _, want := range []string{"ts", "默认值不一致", "CURRENT_TIMESTAMP", "CURRENT_TIMESTAMP()", "CREATE TABLE ... LIKE"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("错误信息应包含 %q，得到 %v", want, err)
+		}
+	}
+
+	// 两侧文本完全一致时通过：同实例 CREATE TABLE ... LIKE 生成的归档表应落在这一档。
+	if err := CompareTableStructure("a", "ah", src, src, nil, nil); err != nil {
+		t.Fatalf("默认值表达式文本一致应通过: %v", err)
+	}
+
+	// 大小写不同同样按字面判为差异：默认值保留字符串字面量大小写，避免把 'A' 与 'a' 混为一谈。
+	upper := []ColumnMeta{{Name: "ts", DataType: "timestamp", ColumnType: "timestamp",
+		ColumnDefault: sql.NullString{String: "current_timestamp", Valid: true}}}
+	if err := CompareTableStructure("a", "ah", src, upper, nil, nil); err == nil {
+		t.Fatal("默认值表达式大小写不同应按字面判为差异")
+	}
+}
+
+// TestCompareTableStructureDoesNotCompareWholeExtra 确认不整串比较 EXTRA：
+// MySQL 8 的 EXTRA 可能带 DEFAULT_GENERATED、on update CURRENT_TIMESTAMP，
+// 整串比较会把同结构表误判为不一致。
+func TestCompareTableStructureDoesNotCompareWholeExtra(t *testing.T) {
+	src := []ColumnMeta{{Name: "ts", DataType: "timestamp", ColumnType: "timestamp",
+		Extra: "DEFAULT_GENERATED on update CURRENT_TIMESTAMP"}}
+	dst := []ColumnMeta{{Name: "ts", DataType: "timestamp", ColumnType: "timestamp",
+		Extra: "DEFAULT_GENERATED"}}
+	if err := CompareTableStructure("a", "ah", src, dst, nil, nil); err != nil {
+		t.Fatalf("EXTRA 其余部分不同不应误报: %v", err)
+	}
+}
+
+// TestCompareTableStructureNonCharCharsetNull 确认非字符列两侧字符集/排序规则均为 NULL 时通过。
+func TestCompareTableStructureNonCharCharsetNull(t *testing.T) {
+	cols := []ColumnMeta{
+		{Name: "id", DataType: "bigint", ColumnType: "bigint"},
+		{Name: "amount", DataType: "decimal", ColumnType: "decimal(18,2)"},
+	}
+	if err := CompareTableStructure("a", "ah", cols, cols, nil, nil); err != nil {
+		t.Fatalf("非字符列字符集均为 NULL 应通过: %v", err)
+	}
+}
+
+// TestCompareTableStructureCharsetCaseInsensitive 确认字符集/排序规则名称忽略大小写。
+func TestCompareTableStructureCharsetCaseInsensitive(t *testing.T) {
+	src := []ColumnMeta{{Name: "note", DataType: "varchar", ColumnType: "varchar(10)",
+		CharacterSetName: sql.NullString{String: "UTF8MB4", Valid: true},
+		CollationName:    sql.NullString{String: "UTF8MB4_0900_AI_CI", Valid: true}}}
+	dst := []ColumnMeta{{Name: "note", DataType: "varchar", ColumnType: "varchar(10)",
+		CharacterSetName: sql.NullString{String: "utf8mb4", Valid: true},
+		CollationName:    sql.NullString{String: "utf8mb4_0900_ai_ci", Valid: true}}}
+	if err := CompareTableStructure("a", "ah", src, dst, nil, nil); err != nil {
+		t.Fatalf("字符集名称应忽略大小写: %v", err)
+	}
+}
+
+// TestCompareTableStructureGenerationExpressionTrimOnly 确认生成表达式只清理首尾空白，
+// 不做语义改写：语义相同但写法不同一律拒绝。
+func TestCompareTableStructureGenerationExpressionTrimOnly(t *testing.T) {
+	src := []ColumnMeta{{Name: "calc", DataType: "int", ColumnType: "int",
+		Extra: "VIRTUAL GENERATED", GenerationExpression: "amount * 2"}}
+	dst := []ColumnMeta{{Name: "calc", DataType: "int", ColumnType: "int",
+		Extra: "VIRTUAL GENERATED", GenerationExpression: "  amount * 2  "}}
+	if err := CompareTableStructure("a", "ah", src, dst, nil, nil); err != nil {
+		t.Fatalf("仅首尾空白不同应通过: %v", err)
+	}
+	dst[0].GenerationExpression = "amount  *  2"
+	if err := CompareTableStructure("a", "ah", src, dst, nil, nil); err == nil {
+		t.Fatal("表达式内部写法不同应拒绝，不做语义改写")
+	}
+	dst[0].GenerationExpression = "amount*2"
+	if err := CompareTableStructure("a", "ah", src, dst, nil, nil); err == nil {
+		t.Fatal("去掉内部空格的等价写法也应拒绝，不做语义改写")
+	}
+}
+
+// TestGeneratedKind 确认生成属性只区分三种，且不整串比较 EXTRA。
+func TestGeneratedKind(t *testing.T) {
+	cases := map[string]string{
+		"":                  "普通列",
+		"auto_increment":    "普通列",
+		"DEFAULT_GENERATED": "普通列",
+		"DEFAULT_GENERATED on update CURRENT_TIMESTAMP": "普通列",
+		"VIRTUAL GENERATED":                             "虚拟生成列",
+		"STORED GENERATED":                              "存储生成列",
+		"DEFAULT_GENERATED VIRTUAL GENERATED":           "虚拟生成列",
+	}
+	for extra, want := range cases {
+		if got := generatedKind(extra); got != want {
+			t.Errorf("EXTRA=%q 应判为 %s，得到 %s", extra, want, got)
+		}
+	}
+}
+
+// TestSampleColumnsIncludesGenerated 确认读取清单纳入生成列（写入清单仍排除）。
+func TestSampleColumnsIncludesGenerated(t *testing.T) {
+	cols := []ColumnMeta{
+		{Name: "id", DataType: "bigint"},
+		{Name: "amount", DataType: "decimal"},
+		{Name: "calc", DataType: "int", Extra: "VIRTUAL GENERATED"},
+	}
+	got := buildGateColumns(cols, "id")
+	if len(got) != 2 || got[1].Name != "calc" {
+		t.Fatalf("读取清单应纳入生成列，得到 %+v", got)
+	}
+	// insertableColumns 仍排除生成列：MySQL 不允许显式写入生成列。
+	var insertable []string
+	for _, c := range cols {
+		if !isGeneratedColumn(c.Extra) {
+			insertable = append(insertable, c.Name)
+		}
+	}
+	if len(insertable) != 2 || insertable[1] != "amount" {
+		t.Fatalf("写入清单应继续排除生成列，得到 %+v", insertable)
 	}
 }
